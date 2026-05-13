@@ -70,6 +70,12 @@ def parse_args():
     deeplab_group.add_argument("--use-deeplab", dest="use_deeplab", action="store_true")
     deeplab_group.add_argument("--no-deeplab", dest="use_deeplab", action="store_false")
     parser.set_defaults(use_deeplab=True)
+    parser.add_argument(
+        "--deeplab-ckpt-path",
+        type=str,
+        default=None,
+        help="Path to custom DeepLabv3 checkpoint. If provided, loads fine-tuned weights instead of official pretrained.",
+    )
 
     parser.add_argument(
         "--bottleneck-attn-mode",
@@ -105,6 +111,18 @@ def parse_args():
         type=float,
         default=1.0,
         help="Gate strength for mask-prior modes gate and concat_gate.",
+    )
+    parser.add_argument(
+        "--mask-refine-mode",
+        choices=("none", "residual", "edge"),
+        default="none",
+        help="Optional refinement before mask_head. edge uses img1/img2 gradient difference, not M_full.",
+    )
+    parser.add_argument(
+        "--mask-refine-alpha",
+        type=float,
+        default=1.0,
+        help="Edge cue strength for --mask-refine-mode edge.",
     )
 
     # 损失函数与权重。
@@ -229,7 +247,10 @@ def main():
         feature_attn_config=args.feature_attn_config,
         mask_prior_mode=args.mask_prior_mode,
         mask_prior_alpha=args.mask_prior_alpha,
+        mask_refine_mode=args.mask_refine_mode,
+        mask_refine_alpha=args.mask_refine_alpha,
         use_deeplab=args.use_deeplab,
+        deeplab_ckpt_path=args.deeplab_ckpt_path,
     ).to(device)
     params = sum(p.numel() for p in model.parameters() if p.requires_grad)
     print(f"Swin-Fusion Model Parameters: {params / 1e6:.2f}M")
@@ -239,6 +260,7 @@ def main():
         print(f"Feature attention config: {args.feature_attn_config}")
     print(f"Resolved feature attention: {model.feature_attn_stage_modes}")
     print(f"Mask prior mode: {args.mask_prior_mode} alpha={args.mask_prior_alpha}")
+    print(f"Mask refine mode: {args.mask_refine_mode} alpha={args.mask_refine_alpha}")
 
     # 构建损失函数和优化器。
     criterion = build_criterion(args, device)
@@ -280,6 +302,8 @@ def main():
                 "feature_attn_stage_modes": model.feature_attn_stage_modes,
                 "mask_prior_mode": args.mask_prior_mode,
                 "mask_prior_alpha": args.mask_prior_alpha,
+                "mask_refine_mode": args.mask_refine_mode,
+                "mask_refine_alpha": args.mask_refine_alpha,
             },
             "semantic_prior": {
                 "use_semantic_prior": args.use_semantic_prior,
@@ -302,6 +326,7 @@ def main():
                 "checkpoint": str(checkpoint_path),
                 "samples_dir": str(Path(run_dir) / "samples"),
                 "figures_dir": str(Path(run_dir) / "figures"),
+                "mask_stats": str(Path(run_dir) / "samples" / "mask_stats.csv"),
             },
         },
     )

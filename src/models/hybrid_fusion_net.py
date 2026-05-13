@@ -32,7 +32,7 @@ class SemanticPriorM(nn.Module):
       adaptive:     M = Normalize(D * (1 + lam * S_edge) + mu * D * S_conf) ^ gamma
     """
     def __init__(self, diff_mode="lap", semantic_mode="edge", lam=2.0, gamma=1.5,
-                 semantic_alpha=0.7, semantic_mu=0.5, use_deeplab=True):
+                 semantic_alpha=0.7, semantic_mu=0.5, use_deeplab=True, deeplab_ckpt_path=None):
         super().__init__()
         self.diff_mode = diff_mode
         self.semantic_mode = semantic_mode
@@ -41,6 +41,7 @@ class SemanticPriorM(nn.Module):
         self.semantic_alpha = float(semantic_alpha)
         self.semantic_mu = float(semantic_mu)
         self.use_deeplab = bool(use_deeplab)
+        self.deeplab_ckpt_path = deeplab_ckpt_path
 
         if self.use_deeplab:
             try:
@@ -48,8 +49,25 @@ class SemanticPriorM(nn.Module):
             except Exception as e:
                 raise ImportError("torchvision segmentation is required for DeepLabv3 prior.") from e
 
-            weights = DeepLabV3_ResNet50_Weights.DEFAULT
-            self.seg = deeplabv3_resnet50(weights=weights).eval()
+            # Load model with custom weights if provided, otherwise use official pretrained
+            if self.deeplab_ckpt_path is not None:
+                # Load custom fine-tuned weights
+                self.seg = deeplabv3_resnet50(weights=None)
+                checkpoint = torch.load(self.deeplab_ckpt_path, map_location='cpu')
+                if 'model_state_dict' in checkpoint:
+                    # If it's a checkpoint saved by our training script
+                    self.seg.load_state_dict(checkpoint['model_state_dict'])
+                else:
+                    # If it's just the state_dict
+                    self.seg.load_state_dict(checkpoint)
+                print(f"Loaded custom DeepLabv3 weights from: {self.deeplab_ckpt_path}")
+            else:
+                # Use official pretrained weights
+                weights = DeepLabV3_ResNet50_Weights.DEFAULT
+                self.seg = deeplabv3_resnet50(weights=weights)
+                print("Using official DeepLabv3 pretrained weights")
+
+            self.seg = self.seg.eval()
             for p in self.seg.parameters():
                 p.requires_grad_(False)
 
@@ -306,6 +324,39 @@ class StageAttentionEnhance(nn.Module):
         return self.extra(self.base(x))
 
 
+class MaskRefineBlock(nn.Module):
+    """Lightweight residual refinement before mask_head."""
+    def __init__(self, ch):
+        super().__init__()
+        self.block = nn.Sequential(
+            nn.Conv2d(ch, ch, 3, padding=1, bias=False),
+            nn.BatchNorm2d(ch),
+            nn.ReLU(inplace=True),
+            nn.Conv2d(ch, ch, 3, padding=1, bias=False),
+            nn.BatchNorm2d(ch),
+        )
+        self.act = nn.ReLU(inplace=True)
+
+    def forward(self, x):
+        return self.act(x + self.block(x))
+
+
+class EdgeGuidedMaskRefine(nn.Module):
+    """Refine mask features with low-level focus-boundary cues from img1/img2."""
+    def __init__(self, ch):
+        super().__init__()
+        self.edge_proj = nn.Sequential(
+            nn.Conv2d(1, ch, 3, padding=1, bias=False),
+            nn.BatchNorm2d(ch),
+            nn.ReLU(inplace=True),
+        )
+        self.refine = MaskRefineBlock(ch)
+
+    def forward(self, x, edge, alpha=1.0):
+        x = x + float(alpha) * self.edge_proj(edge)
+        return self.refine(x)
+
+
 class PatchTokenMixer(nn.Module):
     """
     Convert (B,C,H,W) -> tokens by PatchEmbed2D, apply Swin blocks, back to (B,C,H',W')
@@ -396,7 +447,9 @@ class HybridFusionNet(nn.Module):
                  feature_attn_config=None,
                  mask_prior_mode="none",
                  mask_prior_alpha=1.0,
-                 use_deeplab=True):
+                 mask_refine_mode="none",
+                 mask_refine_alpha=1.0,
+                 use_deeplab=True, deeplab_ckpt_path=None):
         super().__init__()
         if bottleneck_attn_mode not in ("pseudo", "true_cross"):
             raise ValueError("bottleneck_attn_mode must be 'pseudo' or 'true_cross'")
@@ -419,6 +472,11 @@ class HybridFusionNet(nn.Module):
             raise ValueError("mask_prior_mode must be one of: 'none', 'concat', 'gate', 'concat_gate'")
         self.mask_prior_mode = mask_prior_mode
         self.mask_prior_alpha = float(mask_prior_alpha)
+        valid_mask_refine = ("none", "residual", "edge")
+        if mask_refine_mode not in valid_mask_refine:
+            raise ValueError("mask_refine_mode must be one of: 'none', 'residual', 'edge'")
+        self.mask_refine_mode = mask_refine_mode
+        self.mask_refine_alpha = float(mask_refine_alpha)
         self.last_prior = None
         self.img_size = img_size
         C = base_channels
@@ -433,7 +491,8 @@ class HybridFusionNet(nn.Module):
                 gamma=prior_gamma,
                 semantic_alpha=prior_semantic_alpha,
                 semantic_mu=prior_semantic_mu,
-                use_deeplab=use_deeplab
+                use_deeplab=use_deeplab,
+                deeplab_ckpt_path=deeplab_ckpt_path
             )
         else:
             self.semantic_prior = None
@@ -514,6 +573,13 @@ class HybridFusionNet(nn.Module):
         self.dec2 = nn.Sequential(nn.Conv2d(C * 2, C, 3, padding=1), nn.ReLU(inplace=True))
         self.dec1 = nn.Sequential(nn.Conv2d(C * 2, C, 3, padding=1), nn.ReLU(inplace=True))
         self.dec0 = nn.Sequential(nn.Conv2d(C * 2, C, 3, padding=1), nn.ReLU(inplace=True))
+
+        if self.mask_refine_mode == "residual":
+            self.mask_refine = MaskRefineBlock(C)
+        elif self.mask_refine_mode == "edge":
+            self.mask_refine = EdgeGuidedMaskRefine(C)
+        else:
+            self.mask_refine = nn.Identity()
 
         mask_head_in_ch = C + 1 if self.mask_prior_mode in ("concat", "concat_gate") else C
         self.mask_head = nn.Sequential(
@@ -630,6 +696,38 @@ class HybridFusionNet(nn.Module):
             x = torch.cat([x, M_mask], dim=1)
         return x
 
+    @staticmethod
+    def _image_grad_mag(gray):
+        kx = torch.tensor([[-1, 0, 1],
+                           [-2, 0, 2],
+                           [-1, 0, 1]], dtype=gray.dtype, device=gray.device).view(1, 1, 3, 3)
+        ky = torch.tensor([[-1, -2, -1],
+                           [0, 0, 0],
+                           [1, 2, 1]], dtype=gray.dtype, device=gray.device).view(1, 1, 3, 3)
+        gx = F.conv2d(gray, kx, padding=1)
+        gy = F.conv2d(gray, ky, padding=1)
+        return torch.sqrt(gx * gx + gy * gy + 1e-6)
+
+    @staticmethod
+    def _normalize_map(m):
+        m = m - m.amin(dim=(-2, -1), keepdim=True)
+        return m / (m.amax(dim=(-2, -1), keepdim=True) + 1e-8)
+
+    def _focus_boundary_hint(self, img1, img2, size):
+        g1 = SemanticPriorM._to_gray(img1)
+        g2 = SemanticPriorM._to_gray(img2)
+        edge = (self._image_grad_mag(g1) - self._image_grad_mag(g2)).abs()
+        edge = self._normalize_map(edge)
+        return F.interpolate(edge, size=size, mode="bilinear", align_corners=False)
+
+    def _apply_mask_refine(self, x, img1, img2):
+        if self.mask_refine_mode == "none":
+            return x
+        if self.mask_refine_mode == "residual":
+            return self.mask_refine(x)
+        edge = self._focus_boundary_hint(img1, img2, x.shape[-2:])
+        return self.mask_refine(x, edge, alpha=self.mask_refine_alpha)
+
     def _init_weights(self, m):
         if isinstance(m, nn.Linear):
             trunc_normal_(m.weight, std=.02)
@@ -729,6 +827,7 @@ class HybridFusionNet(nn.Module):
         x = self.up1(x)
         x = self.dec1(torch.cat([x, s1_g], dim=1))
 
+        x = self._apply_mask_refine(x, img1, img2)
         x = self._apply_mask_prior(x, M_full)
         mask_logits = self.mask_head(x)
         mask = torch.sigmoid(mask_logits)

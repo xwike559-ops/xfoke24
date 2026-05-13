@@ -842,7 +842,7 @@ Entry 010 - Per-Stage Attention 20-Epoch Comparison Plan
 
 Date: 2026-05-13
 
-Status: planned, pending user experiments
+Status: user tested, limited improvement
 
 Design Alignment:
 
@@ -886,6 +886,292 @@ Mask difference:
 Whether the slight 10-epoch hint becomes clearer:
 
 Compute / memory cost:
+
+Initial decision:
+
+Next step:
+```
+
+---
+
+Entry 011 - Mask Decision Prior Injection And Diagnostics
+
+Date: 2026-05-13
+
+Status: user tested, not accepted
+
+Design Alignment:
+
+- This entry starts Step 4: mask decision-map optimization.
+- The default behavior remains unchanged with `mask_prior_mode=none`.
+- This step does not change prior M generation, Swin prior bias, bottleneck attention, feature attention, loss, or the final fusion formula.
+- The optimization only studies whether `M_full` should guide the mask decision head.
+- The evaluator now saves mask/prior diagnostics so the next mask optimization can be based on visible and measurable mask behavior.
+
+Optimization Target:
+
+Improve mask decision quality by optionally injecting the prior map before `mask_head`.
+
+Changed Files:
+
+- `src/models/hybrid_fusion_net.py`
+- `src/main.py`
+- `src/engine/evaluator.py`
+- `docs/optimization_logger.md`
+
+New CLI Parameters:
+
+```text
+--mask-prior-mode none|concat|gate|concat_gate
+--mask-prior-alpha 1.0
+```
+
+Mode Definitions:
+
+```text
+none:
+Current baseline. M_full is not used by mask_head.
+
+concat:
+Concatenate M_full to the decoder feature before mask_head.
+This lets mask_head learn how to use M_full without forcing a direction.
+
+gate:
+Use M_full to amplify decoder features before mask_head:
+x = x * (1 + alpha * M_full)
+
+concat_gate:
+First gate decoder features with M_full, then concatenate M_full before mask_head.
+This is the strongest prior-guided mask-decision mode in this entry.
+```
+
+New Diagnostic Outputs:
+
+```text
+samples/pair_xxx_mask_gray.png
+samples/pair_xxx_prior.png
+samples/mask_stats.csv
+```
+
+`mask_stats.csv` Fields:
+
+```text
+mask_mean
+mask_std
+mask_min
+mask_max
+mask_binary_score
+mask_tv
+prior_mean
+prior_std
+prior_mask_corr
+```
+
+Recommended Controlled Experiments:
+
+Keep the current accepted attention/bottleneck settings fixed, then compare:
+
+```powershell
+python src/main.py --experiment-name mask_prior_none --bottleneck-attn-mode true_cross --mask-prior-mode none
+python src/main.py --experiment-name mask_prior_concat --bottleneck-attn-mode true_cross --mask-prior-mode concat
+python src/main.py --experiment-name mask_prior_gate --bottleneck-attn-mode true_cross --mask-prior-mode gate --mask-prior-alpha 1.0
+python src/main.py --experiment-name mask_prior_concat_gate --bottleneck-attn-mode true_cross --mask-prior-mode concat_gate --mask-prior-alpha 1.0
+```
+
+Manual Test Conclusion:
+
+```text
+Run directories:
+
+Best mask_prior_mode:
+None. Directly linking M_full to the mask decision head is not suitable in the current model.
+
+Best mask_prior_alpha:
+
+Fused-image observation:
+
+Mask boundary observation:
+
+Mask gray / fragmentation observation:
+
+Prior-mask correlation:
+The current tests indicate that M should not be forced to build a direct relation with mask.
+
+mask_stats.csv observation:
+
+Artifacts or instability:
+
+Initial decision:
+Stop prioritizing mask_prior_mode and prior-mask alignment loss for now.
+Keep M as an attention prior, but do not force final mask to align with M.
+
+Next step:
+Optimize mask decision quality from other plan directions:
+first run mask bin / TV loss weight ablations, then consider decoder refinement or edge-aware mask loss if needed.
+```
+
+---
+
+Entry 012 - Mask Bin And TV Weight Ablation Plan
+
+Date: 2026-05-13
+
+Status: planned, pending user experiments
+
+Design Alignment:
+
+- This entry continues Step 4: mask decision-map optimization.
+- The previous mask-prior injection test indicates M_full is not suitable for direct mask-head guidance.
+- This step follows `plan_big.md`: first tune existing mask bin and TV weights before adding decoder refinement or new edge-aware losses.
+- No model structure is changed in this step.
+- Prior M generation, Swin prior bias, bottleneck attention, feature attention, decoder, mask head, and fusion formula stay unchanged.
+
+Optimization Target:
+
+Find a better balance between mask decisiveness and mask spatial continuity.
+
+Existing Loss Terms:
+
+```text
+L_mask_bin = mean(mask * (1 - mask))
+L_mask_tv = mean(abs(mask_h_diff)) + mean(abs(mask_w_diff))
+```
+
+Interpretation:
+
+```text
+w_mask_bin higher:
+Encourages mask to be closer to 0/1 and reduces gray average fusion.
+
+w_mask_tv higher:
+Encourages smoother mask and reduces fragments/noise.
+
+w_mask_tv lower:
+Allows sharper mask transitions, but may increase fragmentation.
+```
+
+Recommended Controlled Experiments:
+
+Keep the current accepted structure fixed, then compare:
+
+```powershell
+python src/main.py --experiment-name mask_loss_base --train-dir dataset/train --val-dir dataset/val --test-dir dataset/test --img-size 512 --batch-size 2 --epochs 10 --bottleneck-attn-mode true_cross --feature-attn-config stage1:eca_spatial,stage2:multiscale,stage3:spatial,stage4:eca --mask-prior-mode none --w-mask-bin 0.05 --w-mask-tv 0.02
+python src/main.py --experiment-name mask_loss_bin010_tv002 --train-dir dataset/train --val-dir dataset/val --test-dir dataset/test --img-size 512 --batch-size 2 --epochs 10 --bottleneck-attn-mode true_cross --feature-attn-config stage1:eca_spatial,stage2:multiscale,stage3:spatial,stage4:eca --mask-prior-mode none --w-mask-bin 0.10 --w-mask-tv 0.02
+python src/main.py --experiment-name mask_loss_bin005_tv001 --train-dir dataset/train --val-dir dataset/val --test-dir dataset/test --img-size 512 --batch-size 2 --epochs 10 --bottleneck-attn-mode true_cross --feature-attn-config stage1:eca_spatial,stage2:multiscale,stage3:spatial,stage4:eca --mask-prior-mode none --w-mask-bin 0.05 --w-mask-tv 0.01
+python src/main.py --experiment-name mask_loss_bin010_tv001 --train-dir dataset/train --val-dir dataset/val --test-dir dataset/test --img-size 512 --batch-size 2 --epochs 10 --bottleneck-attn-mode true_cross --feature-attn-config stage1:eca_spatial,stage2:multiscale,stage3:spatial,stage4:eca --mask-prior-mode none --w-mask-bin 0.10 --w-mask-tv 0.01
+python src/main.py --experiment-name mask_loss_bin005_tv005 --train-dir dataset/train --val-dir dataset/val --test-dir dataset/test --img-size 512 --batch-size 2 --epochs 10 --bottleneck-attn-mode true_cross --feature-attn-config stage1:eca_spatial,stage2:multiscale,stage3:spatial,stage4:eca --mask-prior-mode none --w-mask-bin 0.05 --w-mask-tv 0.05
+```
+
+Manual Test Conclusion:
+
+```text
+Run directories:
+
+Best w_mask_bin:
+
+Best w_mask_tv:
+
+Fused-image observation:
+
+Mask gray / binary observation:
+
+Mask fragmentation observation:
+
+Mask boundary observation:
+
+mask_stats.csv observation:
+
+Initial decision:
+Mask bin / TV weight tuning has limited improvement. It is not enough to solve the current mask decision-map problem.
+
+Next step:
+Implement mask_refine_mode without using M_full.
+```
+
+---
+
+Entry 013 - Mask Refinement Before Mask Head
+
+Date: 2026-05-13
+
+Status: implemented, pending user experiments
+
+Design Alignment:
+
+- This entry continues Step 4: mask decision-map optimization.
+- M_full direct mask guidance and mask bin / TV weight tuning both show limited usefulness.
+- This step follows `plan_big.md`: if mask boundary remains weak, add decoder/mask-head refinement.
+- This implementation does not use M_full and does not add prior-mask alignment.
+- Prior M generation, Swin prior bias, bottleneck attention, feature attention, loss, and final fusion formula remain unchanged.
+
+Optimization Target:
+
+Improve mask boundary recovery and local decision stability by refining decoder features before `mask_head`.
+
+Changed Files:
+
+- `src/models/hybrid_fusion_net.py`
+- `src/main.py`
+- `docs/optimization_logger.md`
+
+New CLI Parameters:
+
+```text
+--mask-refine-mode none|residual|edge
+--mask-refine-alpha 1.0
+```
+
+Mode Definitions:
+
+```text
+none:
+Current baseline. No extra refinement before mask_head.
+
+residual:
+Add a lightweight residual convolution refinement block before mask_head.
+This tests whether mask_head needs stronger local feature processing.
+
+edge:
+Use a low-level focus-boundary hint from img1/img2 gradient-magnitude difference,
+then apply residual refinement before mask_head.
+This does not use M_full.
+```
+
+Recommended Controlled Experiments:
+
+Keep current accepted structure fixed and keep `mask_prior_mode=none`:
+
+```powershell
+python src/main.py --experiment-name mask_refine_none --train-dir dataset/train --val-dir dataset/val --test-dir dataset/test --img-size 512 --batch-size 2 --epochs 10 --bottleneck-attn-mode true_cross --feature-attn-config stage1:eca_spatial,stage2:multiscale,stage3:spatial,stage4:eca --mask-prior-mode none --mask-refine-mode none
+python src/main.py --experiment-name mask_refine_residual --train-dir dataset/train --val-dir dataset/val --test-dir dataset/test --img-size 512 --batch-size 2 --epochs 10 --bottleneck-attn-mode true_cross --feature-attn-config stage1:eca_spatial,stage2:multiscale,stage3:spatial,stage4:eca --mask-prior-mode none --mask-refine-mode residual
+python src/main.py --experiment-name mask_refine_edge --train-dir dataset/train --val-dir dataset/val --test-dir dataset/test --img-size 512 --batch-size 2 --epochs 10 --bottleneck-attn-mode true_cross --feature-attn-config stage1:eca_spatial,stage2:multiscale,stage3:spatial,stage4:eca --mask-prior-mode none --mask-refine-mode edge --mask-refine-alpha 1.0
+```
+
+Alpha Ablation If Edge Is Promising:
+
+```powershell
+python src/main.py --experiment-name mask_refine_edge_a05 --train-dir dataset/train --val-dir dataset/val --test-dir dataset/test --img-size 512 --batch-size 2 --epochs 10 --bottleneck-attn-mode true_cross --feature-attn-config stage1:eca_spatial,stage2:multiscale,stage3:spatial,stage4:eca --mask-prior-mode none --mask-refine-mode edge --mask-refine-alpha 0.5
+python src/main.py --experiment-name mask_refine_edge_a15 --train-dir dataset/train --val-dir dataset/val --test-dir dataset/test --img-size 512 --batch-size 2 --epochs 10 --bottleneck-attn-mode true_cross --feature-attn-config stage1:eca_spatial,stage2:multiscale,stage3:spatial,stage4:eca --mask-prior-mode none --mask-refine-mode edge --mask-refine-alpha 1.5
+```
+
+Manual Test Conclusion:
+
+```text
+Run directories:
+
+Best mask_refine_mode:
+
+Best mask_refine_alpha:
+
+Fused-image observation:
+
+Mask boundary observation:
+
+Mask fragmentation observation:
+
+mask_stats.csv observation:
+
+Artifacts or instability:
 
 Initial decision:
 
