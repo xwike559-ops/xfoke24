@@ -76,6 +76,36 @@ def parse_args():
         choices=("pseudo", "true_cross"),
         default="pseudo",
     )
+    parser.add_argument(
+        "--feature-attn-mode",
+        choices=("baseline", "eca", "spatial", "eca_spatial", "multiscale", "eca_multiscale"),
+        default="baseline",
+        help="Stage guide attention upgrade. baseline keeps the current model unchanged.",
+    )
+    parser.add_argument(
+        "--feature-attn-stages",
+        type=str,
+        default="all",
+        help="Where to apply feature attention: all, none, stage1, stage2, stage3, stage4, stage23, or comma-separated values.",
+    )
+    parser.add_argument(
+        "--feature-attn-config",
+        type=str,
+        default=None,
+        help="Per-stage attention config, e.g. stage1:spatial,stage2:eca_spatial,stage3:eca_multiscale,stage4:eca. Overrides --feature-attn-mode/stages when set.",
+    )
+    parser.add_argument(
+        "--mask-prior-mode",
+        choices=("none", "concat", "gate", "concat_gate"),
+        default="none",
+        help="How to inject M_full before mask_head. none keeps the current mask decoder unchanged.",
+    )
+    parser.add_argument(
+        "--mask-prior-alpha",
+        type=float,
+        default=1.0,
+        help="Gate strength for mask-prior modes gate and concat_gate.",
+    )
 
     # 损失函数与权重。
     # improved 是当前主线版本；stable 保留为对照实验。
@@ -194,11 +224,21 @@ def main():
         prior_bias_mode=args.prior_bias_mode,
         learnable_prior=args.learnable_prior,
         bottleneck_attn_mode=args.bottleneck_attn_mode,
+        feature_attn_mode=args.feature_attn_mode,
+        feature_attn_stages=args.feature_attn_stages,
+        feature_attn_config=args.feature_attn_config,
+        mask_prior_mode=args.mask_prior_mode,
+        mask_prior_alpha=args.mask_prior_alpha,
         use_deeplab=args.use_deeplab,
     ).to(device)
     params = sum(p.numel() for p in model.parameters() if p.requires_grad)
     print(f"Swin-Fusion Model Parameters: {params / 1e6:.2f}M")
     print(f"Bottleneck attention mode: {args.bottleneck_attn_mode}")
+    print(f"Feature attention mode: {args.feature_attn_mode} @ {args.feature_attn_stages}")
+    if args.feature_attn_config:
+        print(f"Feature attention config: {args.feature_attn_config}")
+    print(f"Resolved feature attention: {model.feature_attn_stage_modes}")
+    print(f"Mask prior mode: {args.mask_prior_mode} alpha={args.mask_prior_alpha}")
 
     # 构建损失函数和优化器。
     criterion = build_criterion(args, device)
@@ -234,6 +274,12 @@ def main():
                 "name": model.__class__.__name__,
                 "trainable_params": params,
                 "bottleneck_attn_mode": args.bottleneck_attn_mode,
+                "feature_attn_mode": args.feature_attn_mode,
+                "feature_attn_stages": args.feature_attn_stages,
+                "feature_attn_config": args.feature_attn_config,
+                "feature_attn_stage_modes": model.feature_attn_stage_modes,
+                "mask_prior_mode": args.mask_prior_mode,
+                "mask_prior_alpha": args.mask_prior_alpha,
             },
             "semantic_prior": {
                 "use_semantic_prior": args.use_semantic_prior,

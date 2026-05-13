@@ -11,6 +11,8 @@
 5. 将人工结论部分留给人类进行视觉评估。
 6. 在检查完融合图像、掩码和先验M图之前，不要标记优化为已接受。
 
+---
+
 条目 001 - 底层先验模式扩展
 
 日期：2026-05-09
@@ -110,74 +112,77 @@ python start.py --experiment-name prior_multiscale_focus --prior-diff-mode multi
 
 下一步：
 
-## Entry 002 - Low-Level Prior And Combination Verification
+条目 002 - 低级先验与组合方式验证
 
-Date: 2026-05-09
+日期：2026-05-09
 
-Status: user verified, detailed visual conclusions pending manual fill-in
+状态：用户已验证，详细视觉结论待人工填写
 
-Design Alignment:
+设计对齐性：
 
-- This entry belongs to the prior M optimization stage in `plan_big.md`.
-- The purpose is to compare how different low-level priors affect `M`, `mask`, and `fused_image`.
-- The user has verified that the semantic model is reliable and helpful for fusion quality.
-- Therefore, the next optimization should not remove DeepLabv3, but should study how semantic prior and low-level structural prior should be combined.
+- 本条目属于`plan_big.md`中的先验M优化阶段。
+- 目的是对比不同低级先验如何影响`M`、`mask`和`fused_image`。
+- 用户已验证语义模型对融合质量有帮助且可靠。
+- 因此，下一步优化不应移除DeepLabv3，而应研究语义先验与低级结构先验的组合方式。
 
-Verified Items:
+已验证项目：
 
-- `lap` low-level structure prior.
-- `grad` / `sobel` edge prior.
-- `local_contrast` local contrast prior.
-- `multiscale_focus` multi-scale focus measure prior.
-- Semantic prior and low-level structure prior combination behavior.
+- `lap`低级结构先验。
+- `grad` / `sobel`边缘先验。
+- `local_contrast`局部对比度先验。
+- `multiscale_focus`多尺度焦点测度先验。
+- 语义先验与低级结构先验的组合行为。
 
-Manual Test Conclusion:
+人工测试结论：
 
 ```text
-Run directories:
+运行目录：
 
-Best low-level prior:
+最优低级先验：
 
-Best semantic/structure combination:
+最优语义/结构组合方式：
 
-Fused-image observation:
+融合图像观察：
 
-Mask observation:
+掩码观察：
 
-Prior-M observation:
+先验M观察：
 
-Main problems:
+主要问题：
 
-Initial decision:
+初步决策：
 
-Next discussion:
-Semantic prior and low-level structure prior combination strategy.
+下一步讨论：
+语义先验与低级结构先验的组合策略。
 ```
 
-## Entry 003 - Semantic And Low-Level Prior Combination Modes
 
-Date: 2026-05-09
+---
 
-Status: user verified
+条目 003 - 语义与低级先验的组合模式
 
-Design Alignment:
+日期：2026-05-09
 
-- This step follows the design route: improve prior M before changing attention, mask decoder, or loss.
-- The default behavior remains `prior_semantic_mode=edge`, so the existing baseline is preserved.
-- This step only changes how semantic prior and low-level structural prior are combined inside `SemanticPriorM`.
-- The fusion formula remains unchanged: `fused_image = mask * img1 + (1 - mask) * img2`.
+状态：用户已验证
 
-Optimization Target:
+设计对齐性：
 
-Add four semantic/structure prior combination strategies for controlled ablation.
+- 本步骤遵循设计路线：在改变注意力、掩码解码器或损失前改进先验M。
+- 默认行为保持`prior_semantic_mode=edge`，因此现有基线得以保留。
+- 本步骤仅改变`SemanticPriorM`内部语义先验与低级结构先验的组合方式。
+- 融合公式保持不变：`fused_image = mask * img1 + (1 - mask) * img2`。
 
-Changed Files:
+优化目标：
+
+添加四种语义/结构先验组合策略用于受控消融。
+
+变更文件：
 
 - `src/models/hybrid_fusion_net.py`
 - `src/main.py`
 - `docs/optimization_logger.md`
 
-Available Combination Modes:
+可用组合模式：
 
 ```text
 edge
@@ -186,12 +191,12 @@ weighted_sum
 adaptive
 ```
 
-Combination Formulas:
+组合公式：
 
 ```text
-D = normalized low-level focus/structure difference
-S_conf = DeepLabv3 confidence from avg(img1, img2)
-S_edge = normalized gradient magnitude of S_conf
+D = 归一化的低级焦点/结构差异
+S_conf = 由avg(img1, img2)得出的DeepLabv3置信度
+S_edge = S_conf梯度幅度的归一化值
 ```
 
 ```text
@@ -214,7 +219,7 @@ adaptive:
 M = Normalize(D * (1 + lambda * S_edge) + mu * D * S_conf) ^ gamma
 ```
 
-New CLI Parameters:
+新CLI参数：
 
 ```text
 --prior-semantic-mode edge|gate|weighted_sum|adaptive
@@ -222,14 +227,14 @@ New CLI Parameters:
 --prior-semantic-mu 0.5
 ```
 
-Recommended Ablation Order:
+推荐消融顺序：
 
-1. `edge`: current default baseline.
-2. `gate`: tests whether semantic confidence suppresses noisy low-level responses.
-3. `weighted_sum`: tests whether semantic edge should independently contribute to M.
-4. `adaptive`: tests semantic edge enhancement plus semantic confidence gating while keeping D as the core.
+1. `edge`：当前默认基线。
+2. `gate`：测试语义置信度是否能抑制低级响应中的噪声。
+3. `weighted_sum`：测试语义边缘是否应独立贡献于M。
+4. `adaptive`：测试语义边缘增强加语义置信度门控，同时保持D为核心。
 
-Suggested Commands:
+建议命令：
 
 ```powershell
 python src/main.py --experiment-name semantic_edge --prior-semantic-mode edge
@@ -238,55 +243,57 @@ python src/main.py --experiment-name semantic_weighted_sum --prior-semantic-mode
 python src/main.py --experiment-name semantic_adaptive --prior-semantic-mode adaptive --prior-semantic-mu 0.5
 ```
 
-Manual Test Conclusion:
+人工测试结论：
 
 ```text
-Run directories:
+运行目录：
 
-Best semantic combination mode:
+最优语义组合模式：
 
-Best alpha:
+最优alpha：
 
-Best mu:
+最优mu：
 
-Fused-image observation:
+融合图像观察：
 
-Mask observation:
+掩码观察：
 
-Prior-M observation:
+先验M观察：
 
-Main problems:
+主要问题：
 
-Initial decision:
+初步决策：
 
-Next step:
+下一步：
 ```
 
-## Entry 004 - Swin Attention Prior Bias Modes
+---
 
-Date: 2026-05-09
+条目 004 - Swin注意力先验偏置模式
 
-Status: user verified
+日期：2026-05-09
 
-Design Alignment:
+状态：用户已验证
 
-- This entry starts the second optimization direction in `plan_big.md`: Swin attention prior injection mechanism.
-- The prior map M generation is unchanged in this step.
-- The decoder, loss, bottleneck interaction, and fusion formula are unchanged.
-- The default mode is `sum_log`, preserving the previous implementation as baseline.
+设计对齐性：
 
-Optimization Target:
+- 本条目启动`plan_big.md`中的第二个优化方向：Swin注意力先验注入机制。
+- 本步骤中先验图M生成保持不变。
+- 解码器、损失、瓶颈交互和融合公式保持不变。
+- 默认模式为`sum_log`，保留以前的实现作为基线。
 
-Make the logits-level semantic prior injection in Swin window attention configurable.
+优化目标：
 
-Changed Files:
+使Swin窗口注意力中的logits级语义先验注入可配置。
+
+变更文件：
 
 - `src/models/swin2d_parts.py`
 - `src/models/hybrid_fusion_net.py`
 - `src/main.py`
 - `docs/optimization_logger.md`
 
-Available Prior Bias Modes:
+可用先验偏置模式：
 
 ```text
 sum_log
@@ -296,10 +303,10 @@ diff
 hybrid
 ```
 
-Bias Formulas:
+偏置公式：
 
 ```text
-m_i, m_j = prior values of two tokens in the same window
+m_i, m_j = 同一窗口中两个token的先验值
 sum_bias = 0.5 * (m_i + m_j)
 ```
 
@@ -328,21 +335,21 @@ hybrid:
 bias_ij = log(sum_bias + eps) + m_i * m_j - abs(m_i - m_j)
 ```
 
-New CLI Parameter:
+新CLI参数：
 
 ```text
 --prior-bias-mode sum_log|sum|product|diff|hybrid
 ```
 
-Recommended Ablation Order:
+推荐消融顺序：
 
-1. `sum_log`: current baseline.
-2. `sum`: tests whether the log sharpening is necessary.
-3. `product`: emphasizes pairs where both tokens have high prior response.
-4. `diff`: encourages attention between tokens with similar prior response.
-5. `hybrid`: combines current log sharpening, high-high preference, and similarity preference.
+1. `sum_log`：当前基线。
+2. `sum`：测试对数锐化是否必要。
+3. `product`：强调两个token都具有高先验响应的对。
+4. `diff`：鼓励对先验响应相似的token进行注意。
+5. `hybrid`：结合当前对数锐化、高-高偏好和相似性偏好。
 
-Suggested Commands:
+建议命令：
 
 ```powershell
 python src/main.py --experiment-name bias_sum_log --prior-bias-mode sum_log
@@ -352,52 +359,54 @@ python src/main.py --experiment-name bias_diff --prior-bias-mode diff
 python src/main.py --experiment-name bias_hybrid --prior-bias-mode hybrid
 ```
 
-Manual Test Conclusion:
+人工测试结论：
 
 ```text
-Run directories:
+运行目录：
 
-Best prior_bias_mode:
-hybrid and sum_log are currently the best two modes.
+最优prior_bias_mode：
+hybrid和sum_log目前是最好的两个模式。
 
-Fused-image observation:
+融合图像观察：
 
-Mask observation:
+掩码观察：
 
-Prior-M and mask relation:
+先验M与掩码关系：
 
-Main problems:
+主要问题：
 
-Next step:
-prior_beta ablation after prior_bias_mode is selected.
+下一步：
+在选择先验偏置模式后进行prior_beta消融。
 ```
 
-## Entry 005 - Prior Beta Ablation Plan
+---
 
-Date: 2026-05-11
+条目 005 - Prior Beta消融计划
 
-Status: user verified
+日期：2026-05-11
 
-Design Alignment:
+状态：用户已验证
 
-- This entry continues the second optimization direction: Swin attention prior injection.
-- The prior map M generation is unchanged.
-- The prior bias form is fixed during each run.
-- Only `prior_beta` changes, so the ablation variable is controlled.
-- Decoder, loss, bottleneck interaction, and fusion formula are unchanged.
+设计对齐性：
 
-Experiment Target:
+- 本条目继续第二个优化方向：Swin注意力先验注入。
+- 先验图M生成保持不变。
+- 先验偏置形式在每次运行中固定。
+- 仅`prior_beta`变化，因此消融变量受控。
+- 解码器、损失、瓶颈交互和融合公式保持不变。
 
-Evaluate how strongly the prior bias should affect Swin attention logits.
+实验目标：
 
-Current Candidate Bias Modes:
+评估先验偏置应该以多强的强度影响Swin注意力logits。
+
+当前候选偏置模式：
 
 ```text
 sum_log
 hybrid
 ```
 
-Beta Values To Test:
+待测试的Beta值：
 
 ```text
 0
@@ -407,83 +416,85 @@ Beta Values To Test:
 4.0
 ```
 
-Interpretation:
+解释：
 
 ```text
 prior_beta = 0:
-M is still generated, but it does not affect attention logits.
+M仍然生成，但不影响注意力logits。
 
 prior_beta = 0.5:
-Weak prior injection.
+弱先验注入。
 
 prior_beta = 1.0:
-Current default baseline.
+当前默认基线。
 
 prior_beta = 2.0:
-Stronger prior injection.
+更强的先验注入。
 
 prior_beta = 4.0:
-Aggressive prior injection; check for over-guidance and artifacts.
+激进的先验注入；检查过度引导和伪影。
 ```
 
-Manual Test Conclusion:
+人工测试结论：
 
 ```text
-Run directories:
+运行目录：
 
-Best prior_bias_mode:
-sum_log and hybrid remain the strongest candidates.
+最优prior_bias_mode：
+sum_log和hybrid仍然是最强的候选。
 
-Best prior_beta:
-Fixed beta in the 0 to 1 range is currently preferred.
+最优prior_beta：
+目前倾向使用0-1范围内的固定beta。
 
-Fused-image observation:
+融合图像观察：
 
-Mask observation:
+掩码观察：
 
-Prior-M and mask relation:
+先验M与掩码关系：
 
-Over-guidance symptoms:
-When beta is increased beyond 1, the model may introduce noise or excessive attention to prior-highlighted regions.
+过度引导症状：
+当beta增加超过1时，模型可能引入噪声或对先验突出区域的过度关注。
 
-Initial decision:
-Use a fixed prior_beta for now. Do not enable learnable beta at this stage.
+初步决策：
+暂时使用固定的prior_beta。此阶段不启用可学习的beta。
 
-Next step:
-Discuss the next optimization direction after Swin prior injection.
+下一步：
+在Swin先验注入后讨论下一个优化方向。
 ```
 
-## Entry 006 - Bottleneck True Cross-Attention Baseline
+---
 
-Date: 2026-05-11
+条目 006 - 瓶颈真实交叉注意力基线
 
-Status: user verified
+日期：2026-05-11
 
-Design Alignment:
+状态：用户已验证
 
-- This entry starts the third optimization direction in `plan_big.md`: bottleneck cross-attention structure upgrade.
-- The default mode remains `pseudo`, preserving the previous implementation for fair comparison.
-- The new `true_cross` mode explicitly builds tokens from `s4_f1` and `s4_f2`.
-- Prior M generation, Swin prior bias, decoder, loss, and fusion formula are unchanged.
+设计对齐性：
 
-Optimization Target:
+- 本条目启动`plan_big.md`中的第三个优化方向：瓶颈交叉注意力结构升级。
+- 默认模式仍为`pseudo`，保留以前的实现作为公平比较的对照。
+- 新的`true_cross`模式从`s4_f1`和`s4_f2`显式构建token。
+- 先验M生成、Swin先验偏置、解码器、损失和融合公式保持不变。
 
-Compare the current pseudo bottleneck interaction with true dual-branch cross-attention.
+优化目标：
 
-Changed Files:
+对比当前伪瓶颈交互与真实双分支交叉注意力。
+
+变更文件：
 
 - `src/models/hybrid_fusion_net.py`
 - `src/main.py`
 - `docs/optimization_logger.md`
 
-Available Modes:
+可用模式：
 
 ```text
 pseudo
 true_cross
 ```
 
-Mode Definitions:
+模式定义：
 
 ```text
 pseudo:
@@ -500,111 +511,363 @@ t2 = proj2(s4_f2)
 z = CrossAttentionFuse(t1, t2)
 ```
 
-New CLI Parameter:
+新CLI参数：
 
 ```text
 --bottleneck-attn-mode pseudo|true_cross
 ```
 
-Recommended Test:
+推荐测试：
 
-Keep all prior settings fixed to the current best configuration, then compare:
+保持所有先验设置固定为当前最优配置，然后对比：
 
 ```powershell
 python src/main.py --experiment-name bottleneck_pseudo --bottleneck-attn-mode pseudo
 python src/main.py --experiment-name bottleneck_true_cross --bottleneck-attn-mode true_cross
 ```
 
-Manual Test Conclusion:
+人工测试结论：
 
 ```text
-Run directories:
+运行目录：
 
-Best bottleneck_attn_mode:
-true_cross is effective and should be treated as the current attention-interaction baseline.
+最优bottleneck_attn_mode：
+true_cross有效，应作为当前注意力交互基线。
 
-Fused-image observation:
+融合图像观察：
 
-Mask observation:
+掩码观察：
 
-Large-region consistency:
+大区域一致性：
 
-Single-source bias:
+单源图像偏向：
 
-Artifacts or instability:
+伪影或不稳定性：
 
-Initial decision:
+初步决策：
 
-Next step:
-Insert an attention mechanism optimization stage before mask decision-map optimization.
+下一步：
+在掩码决策图优化前插入注意力机制优化阶段。
 ```
 
-## Entry 007 - Attention Mechanism Optimization Plan
+---
 
-Date: 2026-05-11
+条目 007 - 注意力机制优化计划
 
-Status: planned, pending implementation discussion
+日期：2026-05-11
 
-Design Alignment:
+状态：已规划，条目008中开始首次实现
 
-- This entry is inserted after the bottleneck true cross-attention verification and before mask decision-map optimization.
-- The user has verified that true cross-attention is effective.
-- The next step should strengthen the attention modules and feature interaction before changing mask loss, mask decoder, or the final fusion rule.
-- Prior M generation, prior bias mode, prior_beta, loss, and `fused_image = mask * img1 + (1 - mask) * img2` should remain unchanged during this stage unless a later ablation explicitly targets them.
+设计对齐性：
 
-Optimization Target:
+- 本条目插入在瓶颈真实交叉注意力验证之后，掩码决策图优化之前。
+- 用户已验证真实交叉注意力有效。
+- 下一步应在改变掩码损失、掩码解码器或最终融合规则之前，加强注意力模块和特征交互。
+- 本阶段应保持先验M生成、先验偏置模式、prior_beta、损失和`fused_image = mask * img1 + (1 - mask) * img2`不变，除非后续消融明确针对它们。
 
-Improve the attention mechanism so the model sends cleaner and more discriminative features into the mask decoder.
+优化目标：
 
-Todo Items From `plan_big.md`:
+改进注意力机制，使模型向掩码解码器发送更清晰、更具判别性的特征。
+
+来自`plan_big.md`的待办项：
 
 ```text
-1. Replace overly simple channel attention with ECA-Net style lightweight channel attention.
-2. Add spatial attention.
-3. Add multi-scale attention to consider dependencies under different receptive fields.
-4. Study where to insert attention modules:
+1. 用ECA-Net风格的轻量级通道注意力替代过度简单的通道注意力。
+2. 添加空间注意力。
+3. 添加多尺度注意力以考虑不同感受野下的依赖关系。
+4. 研究注意力模块的插入位置：
    - Stem / Stage1
    - Stage2-3
    - Stage4
    - Bottleneck
    - Decoder
-5. Compare self-attention, cross-attention, and self-to-cross mixed attention where suitable.
-6. Keep deformable attention as optional later work, not the immediate first implementation.
+5. 对比自注意力、交叉注意力和自到交叉混合注意力。
+6. 将可变形注意力作为可选的后续工作，不是立即实现的第一步。
 ```
 
-Recommended Step Order:
+推荐步骤顺序：
 
 ```text
-Step A:
-Use the verified true_cross bottleneck as the current baseline.
+第A步：
+使用已验证的true_cross瓶颈作为当前基线。
 
-Step B:
-Add ECA-style channel attention only.
+第B步：
+仅添加ECA风格通道注意力。
 
-Step C:
-Add spatial attention only.
+第C步：
+仅添加空间注意力。
 
-Step D:
-Test channel + spatial attention together.
+第D步：
+一起测试通道+空间注意力。
 
-Step E:
-Test multi-scale attention / multi-window Swin only after B-D are clear.
+第E步：
+仅在B-D清楚后再测试多尺度注意力/多窗口Swin。
 
-Step F:
-Only after the attention baseline is selected, move to mask decision-map optimization.
+第F步：
+仅在选择了注意力基线后，才进入掩码决策图优化。
 ```
 
-Control Variables:
+控制变量：
 
 ```text
-prior_diff_mode: keep current selected setting
-prior_semantic_mode: keep current selected setting
-prior_bias_mode: keep current selected setting, likely sum_log or hybrid
-prior_beta: keep fixed in the verified stable range
+prior_diff_mode：保持当前选定设置
+prior_semantic_mode：保持当前选定设置
+prior_bias_mode：保持当前选定设置，可能为sum_log或hybrid
+prior_beta：保持在已验证的稳定范围内固定
+bottleneck_attn_mode：true_cross
+loss：不变
+decoder：保持不变，除非当前步骤明确针对解码器注意力
+融合公式：不变
+```
+
+人工测试结论：
+
+```text
+运行目录：
+
+最优注意力升级：
+
+最优插入位置：
+
+融合图像观察：
+
+掩码观察：
+
+先验M与掩码关系：
+
+计算/显存成本：
+
+伪影或不稳定性：
+
+初步决策：
+
+下一步：
+```
+
+---
+
+条目 008 - 阶段特征注意力消融模式
+
+日期：2026-05-12
+
+状态：已实现，等待用户实验
+
+设计对齐性：
+
+- 本条目执行第3.5阶段注意力机制优化的第一部分。
+- 当前模型行为通过默认`feature_attn_mode=baseline`保留。
+- 已验证的`true_cross`瓶颈可在测试这些模式时保持固定。
+- 先验M生成、先验偏置模式、prior_beta、损失、解码器、掩码头和最终融合公式保持不变。
+- 每个实验应仅改变特征注意力模式或插入阶段。
+
+优化目标：
+
+改进每个编码器阶段后的引导特征注意力，然后再进入掩码决策图优化。
+
+变更文件：
+
+- `src/models/hybrid_fusion_net.py`
+- `src/main.py`
+- `docs/optimization_logger.md`
+
+新增模块：
+
+```text
+ECAChannelAttention：
+ECA-Net风格的轻量级通道注意力。
+
+SpatialAttentionModule：
+CBAM风格的空间注意力，使用通道平均和最大值图。
+
+MultiScaleSpatialAttention：
+具有多个感受野的空间注意力：3x3、5x5和7x7。
+
+StageAttentionEnhance：
+保留原始SpatialEnhanceModule基线，然后可选地添加一个选定的注意力升级。
+```
+
+新CLI参数：
+
+```text
+--feature-attn-mode baseline|eca|spatial|eca_spatial|multiscale|eca_multiscale
+--feature-attn-stages all|none|stage1|stage2|stage3|stage4|stage23
+```
+
+模式定义：
+
+```text
+baseline：
+仅原始SpatialEnhanceModule。这是不变的控制版本。
+
+eca：
+原始SpatialEnhanceModule + ECA通道注意力。
+
+spatial：
+原始SpatialEnhanceModule + CBAM风格空间注意力。
+
+eca_spatial：
+原始SpatialEnhanceModule + ECA通道注意力 + CBAM风格空间注意力。
+
+multiscale：
+原始SpatialEnhanceModule + 多尺度空间注意力。
+
+eca_multiscale：
+原始SpatialEnhanceModule + ECA通道注意力 + 多尺度空间注意力。
+```
+
+推荐受控实验：
+
+```powershell
+python src/main.py --experiment-name attn_baseline_true_cross --bottleneck-attn-mode true_cross --feature-attn-mode baseline
+python src/main.py --experiment-name attn_eca_all --bottleneck-attn-mode true_cross --feature-attn-mode eca --feature-attn-stages all
+python src/main.py --experiment-name attn_spatial_all --bottleneck-attn-mode true_cross --feature-attn-mode spatial --feature-attn-stages all
+python src/main.py --experiment-name attn_eca_spatial_all --bottleneck-attn-mode true_cross --feature-attn-mode eca_spatial --feature-attn-stages all
+python src/main.py --experiment-name attn_multiscale_all --bottleneck-attn-mode true_cross --feature-attn-mode multiscale --feature-attn-stages all
+python src/main.py --experiment-name attn_eca_multiscale_all --bottleneck-attn-mode true_cross --feature-attn-mode eca_multiscale --feature-attn-stages all
+```
+
+阶段位置消融：
+
+在选择有前景的模式后，测试插入位置：
+
+```powershell
+python src/main.py --experiment-name attn_eca_stage1 --bottleneck-attn-mode true_cross --feature-attn-mode eca --feature-attn-stages stage1
+python src/main.py --experiment-name attn_eca_stage23 --bottleneck-attn-mode true_cross --feature-attn-mode eca --feature-attn-stages stage23
+python src/main.py --experiment-name attn_eca_stage4 --bottleneck-attn-mode true_cross --feature-attn-mode eca --feature-attn-stages stage4
+```
+
+人工测试结论：
+
+```text
+运行目录：
+
+最优feature_attn_mode：
+
+最优feature_attn_stages：
+
+融合图像观察：
+
+掩码观察：
+
+先验M与掩码关系：
+
+计算/显存成本：
+
+伪影或不稳定性：
+
+初步决策：
+
+下一步：
+```
+---
+
+Entry 009 - Per-Stage Feature Attention Config
+
+Date: 2026-05-12
+
+Status: user verified, 20-epoch comparison pending
+
+Design Alignment:
+
+- This entry continues Step 3.5 attention mechanism optimization.
+- The previous `--feature-attn-mode` and `--feature-attn-stages` workflow remains valid for controlled single-mode ablations.
+- The new `--feature-attn-config` parameter allows Stage1/2/3/4 to use different attention modules in one run.
+- Prior M generation, Swin prior bias, bottleneck true_cross, loss, decoder, mask head, and final fusion formula remain unchanged.
+
+New CLI Parameter:
+
+```text
+--feature-attn-config stage1:spatial,stage2:eca_spatial,stage3:eca_multiscale,stage4:eca
+```
+
+Rules:
+
+```text
+If --feature-attn-config is not set:
+Use --feature-attn-mode + --feature-attn-stages.
+
+If --feature-attn-config is set:
+Use the per-stage config.
+Unspecified stages default to baseline.
+
+Available stages:
+stage1, stage2, stage3, stage4
+
+Available modes:
+baseline, eca, spatial, eca_spatial, multiscale, eca_multiscale
+```
+
+Recommended First Mixed Experiment:
+
+```powershell
+python src/main.py --experiment-name attn_stage_mixed_v1 --bottleneck-attn-mode true_cross --feature-attn-config stage1:spatial,stage2:eca_spatial,stage3:eca_multiscale,stage4:eca
+```
+
+Accepted Candidate Experiment:
+
+```powershell
+python src/main.py --experiment-name attn_stage_optimal_v1 --train-dir dataset/train --val-dir dataset/val --test-dir dataset/test --img-size 512 --batch-size 2 --epochs 10 --bottleneck-attn-mode true_cross --feature-attn-config stage1:eca_spatial,stage2:multiscale,stage3:spatial,stage4:eca
+```
+
+Manual Test Conclusion:
+
+```text
+Run directories:
+attn_stage_optimal_v1
+
+feature_attn_config:
+stage1:eca_spatial,stage2:multiscale,stage3:spatial,stage4:eca
+
+Fused-image observation:
+There is a slight positive hint, but the improvement is not large under the 10-epoch setting.
+
+Mask observation:
+
+Comparison with single-mode attention:
+
+Compute / memory cost:
+
+Artifacts or instability:
+
+Initial decision:
+This mixed per-stage attention configuration is allowed as the current candidate version, but it is not yet accepted as a final improvement.
+
+Next step:
+Compare this configuration against the control version under 20 epochs.
+```
+
+---
+
+Entry 010 - Per-Stage Attention 20-Epoch Comparison Plan
+
+Date: 2026-05-13
+
+Status: planned, pending user experiments
+
+Design Alignment:
+
+- This entry continues Step 3.5 attention mechanism optimization.
+- The 10-epoch `attn_stage_optimal_v1` run shows a slight positive hint, but the gain is not strong enough to finalize.
+- The next experiment compares the same attention configuration against the current control version at 20 epochs.
+- Prior M generation, prior bias mode, prior_beta, bottleneck mode, loss, decoder, mask head, and fusion formula should remain fixed.
+
+Comparison Target:
+
+Check whether the per-stage mixed attention configuration becomes more clearly beneficial after longer training.
+
+Candidate Configuration:
+
+```text
 bottleneck_attn_mode: true_cross
-loss: unchanged
-decoder: unchanged unless the current step explicitly targets decoder attention
-fusion formula: unchanged
+feature_attn_config: stage1:eca_spatial,stage2:multiscale,stage3:spatial,stage4:eca
+epochs: 20
+```
+
+Recommended Commands:
+
+```powershell
+python src/main.py --experiment-name attn_control_true_cross_e20 --train-dir dataset/train --val-dir dataset/val --test-dir dataset/test --img-size 512 --batch-size 2 --epochs 20 --bottleneck-attn-mode true_cross --feature-attn-mode baseline
+python src/main.py --experiment-name attn_stage_optimal_v1_e20 --train-dir dataset/train --val-dir dataset/val --test-dir dataset/test --img-size 512 --batch-size 2 --epochs 20 --bottleneck-attn-mode true_cross --feature-attn-config stage1:eca_spatial,stage2:multiscale,stage3:spatial,stage4:eca
 ```
 
 Manual Test Conclusion:
@@ -612,19 +875,17 @@ Manual Test Conclusion:
 ```text
 Run directories:
 
-Best attention upgrade:
+Control result:
 
-Best insertion position:
+Mixed attention result:
 
-Fused-image observation:
+Fused-image difference:
 
-Mask observation:
+Mask difference:
 
-Prior-M and mask relation:
+Whether the slight 10-epoch hint becomes clearer:
 
 Compute / memory cost:
-
-Artifacts or instability:
 
 Initial decision:
 

@@ -232,6 +232,80 @@ class SpatialEnhanceModule(nn.Module):
         return x * w + x
 
 
+class ECAChannelAttention(nn.Module):
+    """Lightweight ECA-style channel attention with residual scaling."""
+    def __init__(self, ch, kernel_size=3):
+        super().__init__()
+        self.pool = nn.AdaptiveAvgPool2d(1)
+        self.conv = nn.Conv1d(1, 1, kernel_size=kernel_size,
+                              padding=kernel_size // 2, bias=False)
+
+    def forward(self, x):
+        w = self.pool(x).squeeze(-1).transpose(1, 2)  # (B,1,C)
+        w = torch.sigmoid(self.conv(w)).transpose(1, 2).unsqueeze(-1)
+        return x * w + x
+
+
+class SpatialAttentionModule(nn.Module):
+    """CBAM-style spatial attention from channel average and max responses."""
+    def __init__(self, kernel_size=7):
+        super().__init__()
+        padding = kernel_size // 2
+        self.conv = nn.Conv2d(2, 1, kernel_size=kernel_size,
+                              padding=padding, bias=False)
+
+    def forward(self, x):
+        avg = x.mean(dim=1, keepdim=True)
+        maxv, _ = x.max(dim=1, keepdim=True)
+        w = torch.sigmoid(self.conv(torch.cat([avg, maxv], dim=1)))
+        return x * w + x
+
+
+class MultiScaleSpatialAttention(nn.Module):
+    """Spatial attention with several receptive fields for local/global cues."""
+    def __init__(self, kernel_sizes=(3, 5, 7)):
+        super().__init__()
+        self.convs = nn.ModuleList([
+            nn.Conv2d(2, 1, kernel_size=k, padding=k // 2, bias=False)
+            for k in kernel_sizes
+        ])
+
+    def forward(self, x):
+        avg = x.mean(dim=1, keepdim=True)
+        maxv, _ = x.max(dim=1, keepdim=True)
+        stat = torch.cat([avg, maxv], dim=1)
+        logits = torch.stack([conv(stat) for conv in self.convs], dim=0).mean(dim=0)
+        w = torch.sigmoid(logits)
+        return x * w + x
+
+
+class StageAttentionEnhance(nn.Module):
+    """
+    Preserve the existing SpatialEnhanceModule baseline, then optionally add
+    one controlled attention upgrade for ablation.
+    """
+    def __init__(self, ch, mode="baseline"):
+        super().__init__()
+        valid = ("baseline", "eca", "spatial", "eca_spatial", "multiscale", "eca_multiscale")
+        if mode not in valid:
+            raise ValueError(
+                "feature_attn_mode must be one of: "
+                "'baseline', 'eca', 'spatial', 'eca_spatial', 'multiscale', 'eca_multiscale'"
+            )
+        self.base = SpatialEnhanceModule(ch)
+        extras = []
+        if mode in ("eca", "eca_spatial", "eca_multiscale"):
+            extras.append(ECAChannelAttention(ch))
+        if mode in ("spatial", "eca_spatial"):
+            extras.append(SpatialAttentionModule())
+        if mode in ("multiscale", "eca_multiscale"):
+            extras.append(MultiScaleSpatialAttention())
+        self.extra = nn.Sequential(*extras) if extras else nn.Identity()
+
+    def forward(self, x):
+        return self.extra(self.base(x))
+
+
 class PatchTokenMixer(nn.Module):
     """
     Convert (B,C,H,W) -> tokens by PatchEmbed2D, apply Swin blocks, back to (B,C,H',W')
@@ -317,11 +391,35 @@ class HybridFusionNet(nn.Module):
                  prior_beta=1.0, learnable_prior=False,
                  prior_bias_mode="sum_log",
                  bottleneck_attn_mode="pseudo",
+                 feature_attn_mode="baseline",
+                 feature_attn_stages="all",
+                 feature_attn_config=None,
+                 mask_prior_mode="none",
+                 mask_prior_alpha=1.0,
                  use_deeplab=True):
         super().__init__()
         if bottleneck_attn_mode not in ("pseudo", "true_cross"):
             raise ValueError("bottleneck_attn_mode must be 'pseudo' or 'true_cross'")
         self.bottleneck_attn_mode = bottleneck_attn_mode
+        if feature_attn_mode not in self._valid_feature_attn_modes():
+            raise ValueError(
+                "feature_attn_mode must be one of: "
+                "'baseline', 'eca', 'spatial', 'eca_spatial', 'multiscale', 'eca_multiscale'"
+            )
+        self.feature_attn_mode = feature_attn_mode
+        self.feature_attn_stages = self._parse_feature_attn_stages(feature_attn_stages)
+        self.feature_attn_config = feature_attn_config
+        self.feature_attn_stage_modes = self._resolve_feature_attn_stage_modes(
+            feature_attn_mode=feature_attn_mode,
+            feature_attn_stages=feature_attn_stages,
+            feature_attn_config=feature_attn_config,
+        )
+        valid_mask_prior = ("none", "concat", "gate", "concat_gate")
+        if mask_prior_mode not in valid_mask_prior:
+            raise ValueError("mask_prior_mode must be one of: 'none', 'concat', 'gate', 'concat_gate'")
+        self.mask_prior_mode = mask_prior_mode
+        self.mask_prior_alpha = float(mask_prior_alpha)
+        self.last_prior = None
         self.img_size = img_size
         C = base_channels
 
@@ -387,10 +485,10 @@ class HybridFusionNet(nn.Module):
         self.tr_proj3 = nn.Conv2d(C * 2, C, 1)
         self.tr_proj4 = nn.Conv2d(C * 2, C, 1)
 
-        self.em1 = SpatialEnhanceModule(C)
-        self.em2 = SpatialEnhanceModule(C)
-        self.em3 = SpatialEnhanceModule(C)
-        self.em4 = SpatialEnhanceModule(C)
+        self.em1 = self._build_stage_attention(C, "stage1")
+        self.em2 = self._build_stage_attention(C, "stage2")
+        self.em3 = self._build_stage_attention(C, "stage3")
+        self.em4 = self._build_stage_attention(C, "stage4")
 
         # Bottleneck token interaction.
         # CrossAttentionFuse uses query/key/value attention internally, but both
@@ -417,13 +515,120 @@ class HybridFusionNet(nn.Module):
         self.dec1 = nn.Sequential(nn.Conv2d(C * 2, C, 3, padding=1), nn.ReLU(inplace=True))
         self.dec0 = nn.Sequential(nn.Conv2d(C * 2, C, 3, padding=1), nn.ReLU(inplace=True))
 
+        mask_head_in_ch = C + 1 if self.mask_prior_mode in ("concat", "concat_gate") else C
         self.mask_head = nn.Sequential(
-            nn.Conv2d(C, C, 3, padding=1),
+            nn.Conv2d(mask_head_in_ch, C, 3, padding=1),
             nn.ReLU(inplace=True),
             nn.Conv2d(C, 1, 1)
         )
 
         self.apply(self._init_weights)
+
+    @staticmethod
+    def _valid_feature_attn_modes():
+        return ("baseline", "eca", "spatial", "eca_spatial", "multiscale", "eca_multiscale")
+
+    @staticmethod
+    def _parse_feature_attn_stages(stages):
+        if stages is None:
+            return {"stage1", "stage2", "stage3", "stage4"}
+        if isinstance(stages, (list, tuple, set)):
+            items = list(stages)
+        else:
+            items = [s.strip().lower() for s in str(stages).split(",") if s.strip()]
+
+        aliases = {
+            "all": {"stage1", "stage2", "stage3", "stage4"},
+            "none": set(),
+            "stage1": {"stage1"},
+            "s1": {"stage1"},
+            "stage2": {"stage2"},
+            "s2": {"stage2"},
+            "stage3": {"stage3"},
+            "s3": {"stage3"},
+            "stage4": {"stage4"},
+            "s4": {"stage4"},
+            "stage23": {"stage2", "stage3"},
+            "stage2-3": {"stage2", "stage3"},
+            "s23": {"stage2", "stage3"},
+        }
+        parsed = set()
+        for item in items:
+            key = str(item).strip().lower()
+            if key not in aliases:
+                raise ValueError(
+                    "feature_attn_stages must use: all, none, stage1, stage2, "
+                    "stage3, stage4, stage23, or comma-separated combinations"
+                )
+            parsed.update(aliases[key])
+        return parsed
+
+    @classmethod
+    def _parse_feature_attn_config(cls, config):
+        if config is None or str(config).strip() == "":
+            return None
+
+        valid_stages = {"stage1", "stage2", "stage3", "stage4"}
+        stage_aliases = {
+            "stage1": "stage1", "s1": "stage1",
+            "stage2": "stage2", "s2": "stage2",
+            "stage3": "stage3", "s3": "stage3",
+            "stage4": "stage4", "s4": "stage4",
+        }
+        parsed = {stage: "baseline" for stage in valid_stages}
+        for item in str(config).split(","):
+            item = item.strip()
+            if not item:
+                continue
+            if ":" not in item:
+                raise ValueError(
+                    "feature_attn_config must use 'stage:mode' pairs, "
+                    "for example 'stage1:spatial,stage2:eca_spatial'"
+                )
+            stage, mode = [part.strip().lower() for part in item.split(":", 1)]
+            if stage not in stage_aliases:
+                raise ValueError("feature_attn_config stage must be stage1, stage2, stage3, or stage4")
+            if mode not in cls._valid_feature_attn_modes():
+                raise ValueError(
+                    "feature_attn_config mode must be one of: "
+                    "'baseline', 'eca', 'spatial', 'eca_spatial', 'multiscale', 'eca_multiscale'"
+                )
+            parsed[stage_aliases[stage]] = mode
+        return parsed
+
+    @classmethod
+    def _resolve_feature_attn_stage_modes(cls, feature_attn_mode, feature_attn_stages, feature_attn_config):
+        config = cls._parse_feature_attn_config(feature_attn_config)
+        if config is not None:
+            return config
+
+        enabled_stages = cls._parse_feature_attn_stages(feature_attn_stages)
+        return {
+            stage: feature_attn_mode if stage in enabled_stages else "baseline"
+            for stage in ("stage1", "stage2", "stage3", "stage4")
+        }
+
+    def _build_stage_attention(self, channels, stage_name):
+        mode = self.feature_attn_stage_modes.get(stage_name, "baseline")
+        return StageAttentionEnhance(channels, mode=mode)
+
+    def _apply_mask_prior(self, x, M_full):
+        if self.mask_prior_mode == "none":
+            return x
+
+        if M_full is None:
+            M_mask = torch.zeros(
+                x.shape[0], 1, x.shape[2], x.shape[3],
+                device=x.device, dtype=x.dtype
+            )
+        else:
+            M_mask = F.interpolate(M_full, size=x.shape[-2:], mode="bilinear", align_corners=False)
+
+        if self.mask_prior_mode in ("gate", "concat_gate"):
+            x = x * (1.0 + self.mask_prior_alpha * M_mask)
+        if self.mask_prior_mode in ("concat", "concat_gate"):
+            x = torch.cat([x, M_mask], dim=1)
+        return x
 
     def _init_weights(self, m):
         if isinstance(m, nn.Linear):
@@ -466,6 +671,7 @@ class HybridFusionNet(nn.Module):
             M_full = self.semantic_prior(img1, img2)  # (B,1,512,512)
         else:
             M_full = None
+        self.last_prior = M_full.detach() if M_full is not None else None
 
         # ---- stem ----
         f1 = self.stem(img1)
@@ -523,6 +729,7 @@ class HybridFusionNet(nn.Module):
         x = self.up1(x)
         x = self.dec1(torch.cat([x, s1_g], dim=1))
 
+        x = self._apply_mask_prior(x, M_full)
         mask_logits = self.mask_head(x)
         mask = torch.sigmoid(mask_logits)
 
