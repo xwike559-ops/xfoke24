@@ -357,6 +357,88 @@ class EdgeGuidedMaskRefine(nn.Module):
         return self.refine(x)
 
 
+class BoundaryGuidedAttention(nn.Module):
+    """
+    Boundary-Guided Decoder Attention (BGDA).
+
+    Enhances decoder features at focus/defocus boundary regions using
+    a gradient-difference boundary prior B = |∇img1 - ∇img2|.
+
+    Supports ablation modes:
+      - spatial_only : boundary-gated spatial modulation + boundary enhance conv
+      - channel_only : channel recalibration via SE-like gating
+      - full         : spatial + channel (combined)
+
+    This module is applied at selected decoder levels (dec1/dec2/dec3)
+    to provide multi-scale boundary-aware feature refinement. It is
+    independent of M_full and does not force prior-mask alignment.
+
+    Args:
+        ch: input feature channels
+        mode: "none" | "spatial_only" | "channel_only" | "full"
+        alpha: boundary gate modulation strength
+        beta:  boundary enhance conv output strength
+    """
+    def __init__(self, ch, mode="full", alpha=1.0, beta=0.5):
+        super().__init__()
+        if mode not in ("none", "spatial_only", "channel_only", "full"):
+            raise ValueError(
+                "boundary_attn_mode must be one of: "
+                "'none', 'spatial_only', 'channel_only', 'full'"
+            )
+        self.mode = mode
+        self.alpha = float(alpha)
+        self.beta = float(beta)
+
+        if mode in ("spatial_only", "full"):
+            # learnable spatial gate modulated by boundary prior
+            self.gate_conv = nn.Sequential(
+                nn.Conv2d(ch, ch // 4, 1, bias=False),
+                nn.BatchNorm2d(ch // 4),
+                nn.ReLU(inplace=True),
+                nn.Conv2d(ch // 4, 1, 1, bias=True),
+            )
+            # depthwise-separable boundary enhance conv
+            self.boundary_dw = nn.Conv2d(ch, ch, 3, padding=1, groups=ch, bias=False)
+            self.boundary_pw = nn.Sequential(
+                nn.Conv2d(ch, ch, 1, bias=False),
+                nn.BatchNorm2d(ch),
+                nn.ReLU(inplace=True),
+            )
+
+        if mode in ("channel_only", "full"):
+            self.channel_pool = nn.AdaptiveAvgPool2d(1)
+            self.channel_fc = nn.Sequential(
+                nn.Conv2d(ch, ch // 4, 1, bias=False),
+                nn.ReLU(inplace=True),
+                nn.Conv2d(ch // 4, ch, 1, bias=True),
+            )
+
+    def forward(self, x, boundary_map):
+        """
+        x:            (B, C, H, W)   decoder features
+        boundary_map: (B, 1, H, W)   normalised gradient-difference in [0,1]
+        returns:      (B, C, H, W)   boundary-enhanced features
+        """
+        if self.mode == "none":
+            return x
+
+        if self.mode in ("spatial_only", "full"):
+            gate = torch.sigmoid(self.gate_conv(x))
+            b_gate = boundary_map * gate
+
+            b_feat = self.boundary_dw(x)
+            b_feat = self.boundary_pw(b_feat)
+
+            x = x * (1.0 + self.alpha * b_gate) + self.beta * b_feat * b_gate
+
+        if self.mode in ("channel_only", "full"):
+            ch_attn = torch.sigmoid(self.channel_fc(self.channel_pool(x)))
+            x = x * ch_attn
+
+        return x
+
+
 class PatchTokenMixer(nn.Module):
     """
     Convert (B,C,H,W) -> tokens by PatchEmbed2D, apply Swin blocks, back to (B,C,H',W')
@@ -429,6 +511,165 @@ class CrossAttentionFuse(nn.Module):
         return z
 
 
+class FocusCompetitionCrossFuse(nn.Module):
+    """
+    Source-Quality-Gated Cross-Attention Fusion (v2 — redesigned).
+
+    Instead of gating cross-attention OUTPUTS with a zero-sum competition
+    score (C1 + C2 = 1), this module gates the VALUE features at the INPUT
+    side of cross-attention using independent per-token source-quality scores.
+
+    Design rationale (v1 → v2):
+      - Cross-attention is global: every query attends to every source token.
+        Gating the per-position output with a local score created a spatial
+        misalignment between the gate signal and the gated information.
+      - Zero-sum competition (C1 + C2 = 1) forced a winner at every position,
+        which is physically wrong for boundary zones (both partly focused) or
+        textureless regions (neither informative).
+      - V-gating before attention prevents defocused tokens from contributing
+        to ANY query, solving the spatial alignment problem at its root.
+
+    Pipeline (v2):
+      1. Source Quality:  Q1 = quality(t1),  Q2 = quality(t2)   [independent]
+      2. V-Gating:        V2' = t2 * Q2,    V1' = t1 * Q1
+      3. Cross-Attention: a12 = MHA(q=t1, k=t2, v=V2')
+                          a21 = MHA(q=t2, k=t1, v=V1')
+      4. Residual+Fusion: r12 = ResProj(a12 - t1), r21 = ResProj(a21 - t2)
+                          z = (t1+t2)/2 + alpha * (r12 + r21)
+
+    Args:
+        dim: token dimension
+        num_heads: attention heads
+        focus_mode: "energy" | "learned" | "hybrid"
+        residual_mode: "pure" (r = a - t) | "direct" (r = a)
+        focus_alpha: cross-residual injection strength
+    """
+    def __init__(self, dim, num_heads=4, focus_mode="learned",
+                 residual_mode="pure", focus_alpha=1.0):
+        super().__init__()
+        if focus_mode not in ("energy", "learned", "hybrid"):
+            raise ValueError(
+                "focus_mode must be one of: 'energy', 'learned', 'hybrid'"
+            )
+        if residual_mode not in ("pure", "direct"):
+            raise ValueError(
+                "residual_mode must be one of: 'pure', 'direct'"
+            )
+        self.dim = dim
+        self.focus_mode = focus_mode
+        self.residual_mode = residual_mode
+        self.focus_alpha = float(focus_alpha)
+
+        # Shared multi-head cross-attention
+        self.mha = nn.MultiheadAttention(
+            embed_dim=dim, num_heads=num_heads, batch_first=True
+        )
+
+        # Cross-complementary residual projections
+        self.res_proj12 = nn.Sequential(
+            nn.Linear(dim, dim),
+            nn.LayerNorm(dim),
+        )
+        self.res_proj21 = nn.Sequential(
+            nn.Linear(dim, dim),
+            nn.LayerNorm(dim),
+        )
+
+        # Per-branch source-quality scorer.
+        # Applied independently to t1 and t2 with SHARED weights — the scorer
+        # learns a universal "token quality" function rather than pairwise
+        # competition.  Input: single-branch token (dim), output: scalar Q.
+        if focus_mode in ("learned", "hybrid"):
+            self.quality_scorer = nn.Sequential(
+                nn.Linear(dim, dim // 4),
+                nn.LayerNorm(dim // 4),
+                nn.ReLU(inplace=True),
+                nn.Linear(dim // 4, dim // 8),
+                nn.LayerNorm(dim // 8),
+                nn.ReLU(inplace=True),
+                nn.Linear(dim // 8, 1),
+            )
+        else:
+            self.quality_scorer = None
+
+        # Post-fusion FFN
+        self.fusion = nn.Sequential(
+            nn.LayerNorm(dim),
+            nn.Linear(dim, dim * 4),
+            nn.GELU(),
+            nn.Linear(dim * 4, dim),
+        )
+        self.ln = nn.LayerNorm(dim)
+        self.last_quality_1 = None  # (B, L)  diagnostic
+        self.last_quality_2 = None  # (B, L)  diagnostic
+
+    @staticmethod
+    def _feature_energy(t):
+        """Per-token L2 norm, normalised per sample to [0,1]."""
+        e = t.norm(dim=-1, keepdim=True)  # (B, L, 1)
+        e_min = e.amin(dim=1, keepdim=True)
+        e_max = e.amax(dim=1, keepdim=True)
+        return (e - e_min) / (e_max - e_min + 1e-6)
+
+    def _source_quality(self, t):
+        """
+        Compute per-token source quality Q in [0,1].
+
+        Q[p] estimates how reliable token p is as an information SOURCE.
+        High Q → structured, focused features worth attending to.
+        Low  Q → defocused / noisy, should contribute less to attention.
+
+        Applied independently to each branch with shared weights.
+        Q1 and Q2 are NOT constrained to sum to 1.
+        """
+        if self.focus_mode == "energy":
+            return self._feature_energy(t)
+
+        elif self.focus_mode == "learned":
+            raw = self.quality_scorer(t)   # (B, L, 1)
+            return torch.sigmoid(raw)
+
+        elif self.focus_mode == "hybrid":
+            E = self._feature_energy(t)
+            raw = self.quality_scorer(t)
+            L = torch.sigmoid(raw)
+            return 0.5 * E + 0.5 * L
+
+    def forward(self, t1, t2):
+        """
+        t1: (B, L, C)  tokens from img1 branch
+        t2: (B, L, C)  tokens from img2 branch
+        returns z: (B, L, C)  quality-gated fused tokens
+        """
+        # ---- Step 1: per-token source quality (independent, no zero-sum) ----
+        Q1 = self._source_quality(t1)  # (B, L, 1)
+        Q2 = self._source_quality(t2)  # (B, L, 1)
+        self.last_quality_1 = Q1.detach().squeeze(-1)
+        self.last_quality_2 = Q2.detach().squeeze(-1)
+
+        # ---- Step 2: gate source values BEFORE cross-attention ----
+        # Defocused tokens get low Q → their V contribution is suppressed
+        # for ALL queries globally, avoiding the local-gate/global-attention mismatch.
+        V2 = t2 * Q2
+        V1 = t1 * Q1
+
+        # ---- Step 3: cross-attention with quality-gated values ----
+        a12, _ = self.mha(query=t1, key=t2, value=V2, need_weights=False)
+        a21, _ = self.mha(query=t2, key=t1, value=V1, need_weights=False)
+
+        # ---- Step 4: residuals + fusion (no output-side gating needed) ----
+        if self.residual_mode == "pure":
+            r12 = self.res_proj12(a12 - t1)
+            r21 = self.res_proj21(a21 - t2)
+        else:
+            r12 = self.res_proj12(a12)
+            r21 = self.res_proj21(a21)
+
+        z = (t1 + t2) / 2.0 + self.focus_alpha * (r12 + r21)
+        z = self.ln(z + self.fusion(z))
+        return z
+
+
 class HybridFusionNet(nn.Module):
     """
     Hybrid encoder + Swin token mixer + decoder mask
@@ -449,11 +690,23 @@ class HybridFusionNet(nn.Module):
                  mask_prior_alpha=1.0,
                  mask_refine_mode="none",
                  mask_refine_alpha=1.0,
+                 boundary_attn_mode="none",
+                 boundary_attn_alpha=1.0,
+                 boundary_attn_beta=0.5,
+                 boundary_attn_stages="dec1,dec2,dec3",
+                 focus_competition_mode="learned",
+                 focus_competition_alpha=1.0,
+                 focus_competition_residual="pure",
                  use_deeplab=True, deeplab_ckpt_path=None):
         super().__init__()
-        if bottleneck_attn_mode not in ("pseudo", "true_cross"):
-            raise ValueError("bottleneck_attn_mode must be 'pseudo' or 'true_cross'")
+        if bottleneck_attn_mode not in ("pseudo", "true_cross", "focus_competition"):
+            raise ValueError(
+                "bottleneck_attn_mode must be 'pseudo', 'true_cross', or 'focus_competition'"
+            )
         self.bottleneck_attn_mode = bottleneck_attn_mode
+        self.focus_competition_mode = focus_competition_mode
+        self.focus_competition_alpha = float(focus_competition_alpha)
+        self.focus_competition_residual = focus_competition_residual
         if feature_attn_mode not in self._valid_feature_attn_modes():
             raise ValueError(
                 "feature_attn_mode must be one of: "
@@ -477,7 +730,20 @@ class HybridFusionNet(nn.Module):
             raise ValueError("mask_refine_mode must be one of: 'none', 'residual', 'edge'")
         self.mask_refine_mode = mask_refine_mode
         self.mask_refine_alpha = float(mask_refine_alpha)
+        valid_boundary_attn = ("none", "spatial_only", "channel_only", "full")
+        if boundary_attn_mode not in valid_boundary_attn:
+            raise ValueError(
+                "boundary_attn_mode must be one of: "
+                "'none', 'spatial_only', 'channel_only', 'full'"
+            )
+        self.boundary_attn_mode = boundary_attn_mode
+        self.boundary_attn_alpha = float(boundary_attn_alpha)
+        self.boundary_attn_beta = float(boundary_attn_beta)
+        self.boundary_attn_stages = self._parse_boundary_attn_stages(boundary_attn_stages)
         self.last_prior = None
+        self.last_focus_C1 = None  # populated when bottleneck is focus_competition
+        self.last_quality_1 = None  # (B, L) source quality of img1 tokens (v2)
+        self.last_quality_2 = None  # (B, L) source quality of img2 tokens (v2)
         self.img_size = img_size
         C = base_channels
 
@@ -555,13 +821,13 @@ class HybridFusionNet(nn.Module):
         # described as token-level asymmetric interaction / pseudo cross-attention,
         # not strict dual-image cross-attention.
         self.bottleneck_embed = nn.Conv2d(C * 2, 192, 1)
-        if self.bottleneck_attn_mode == "true_cross":
+        if self.bottleneck_attn_mode in ("true_cross", "focus_competition"):
             self.bottleneck_proj1 = nn.Conv2d(C, 192, 1)
             self.bottleneck_proj2 = nn.Conv2d(C, 192, 1)
         else:
             self.bottleneck_proj1 = None
             self.bottleneck_proj2 = None
-        self.cross_fuse = CrossAttentionFuse(dim=192, num_heads=6)
+        self.cross_fuse = self._build_cross_fuse()
         self.bottleneck_back = nn.Conv2d(192, C, 1)
 
         self.up3 = nn.ConvTranspose2d(C, C, 2, stride=2)
@@ -573,6 +839,25 @@ class HybridFusionNet(nn.Module):
         self.dec2 = nn.Sequential(nn.Conv2d(C * 2, C, 3, padding=1), nn.ReLU(inplace=True))
         self.dec1 = nn.Sequential(nn.Conv2d(C * 2, C, 3, padding=1), nn.ReLU(inplace=True))
         self.dec0 = nn.Sequential(nn.Conv2d(C * 2, C, 3, padding=1), nn.ReLU(inplace=True))
+
+        # ---- boundary-guided decoder attention ----
+        if self.boundary_attn_mode != "none":
+            self.bga3 = BoundaryGuidedAttention(
+                C, mode=self.boundary_attn_mode,
+                alpha=self.boundary_attn_alpha, beta=self.boundary_attn_beta
+            ) if "dec3" in self.boundary_attn_stages else nn.Identity()
+            self.bga2 = BoundaryGuidedAttention(
+                C, mode=self.boundary_attn_mode,
+                alpha=self.boundary_attn_alpha, beta=self.boundary_attn_beta
+            ) if "dec2" in self.boundary_attn_stages else nn.Identity()
+            self.bga1 = BoundaryGuidedAttention(
+                C, mode=self.boundary_attn_mode,
+                alpha=self.boundary_attn_alpha, beta=self.boundary_attn_beta
+            ) if "dec1" in self.boundary_attn_stages else nn.Identity()
+        else:
+            self.bga3 = nn.Identity()
+            self.bga2 = nn.Identity()
+            self.bga1 = nn.Identity()
 
         if self.mask_refine_mode == "residual":
             self.mask_refine = MaskRefineBlock(C)
@@ -593,6 +878,33 @@ class HybridFusionNet(nn.Module):
     @staticmethod
     def _valid_feature_attn_modes():
         return ("baseline", "eca", "spatial", "eca_spatial", "multiscale", "eca_multiscale")
+
+    @staticmethod
+    def _parse_boundary_attn_stages(stages):
+        if stages is None:
+            return {"dec1", "dec2", "dec3"}
+        if isinstance(stages, (list, tuple, set)):
+            items = list(stages)
+        else:
+            items = [s.strip().lower() for s in str(stages).split(",") if s.strip()]
+
+        aliases = {
+            "all": {"dec1", "dec2", "dec3"},
+            "none": set(),
+            "dec1": {"dec1"},
+            "dec2": {"dec2"},
+            "dec3": {"dec3"},
+        }
+        parsed = set()
+        for item in items:
+            key = str(item).strip().lower()
+            if key not in aliases:
+                raise ValueError(
+                    "boundary_attn_stages must use: all, none, dec1, dec2, dec3, "
+                    "or comma-separated combinations (e.g. dec1,dec2,dec3)"
+                )
+            parsed.update(aliases[key])
+        return parsed
 
     @staticmethod
     def _parse_feature_attn_stages(stages):
@@ -677,6 +989,16 @@ class HybridFusionNet(nn.Module):
     def _build_stage_attention(self, channels, stage_name):
         mode = self.feature_attn_stage_modes.get(stage_name, "baseline")
         return StageAttentionEnhance(channels, mode=mode)
+
+    def _build_cross_fuse(self):
+        if self.bottleneck_attn_mode == "focus_competition":
+            return FocusCompetitionCrossFuse(
+                dim=192, num_heads=6,
+                focus_mode=self.focus_competition_mode,
+                residual_mode=self.focus_competition_residual,
+                focus_alpha=self.focus_competition_alpha,
+            )
+        return CrossAttentionFuse(dim=192, num_heads=6)
 
     def _apply_mask_prior(self, x, M_full):
         if self.mask_prior_mode == "none":
@@ -771,6 +1093,12 @@ class HybridFusionNet(nn.Module):
             M_full = None
         self.last_prior = M_full.detach() if M_full is not None else None
 
+        # ---- boundary prior (gradient difference, independent of M_full) ----
+        if self.boundary_attn_mode != "none":
+            B_full = self._focus_boundary_hint(img1, img2, img1.shape[-2:])
+        else:
+            B_full = None
+
         # ---- stem ----
         f1 = self.stem(img1)
         f2 = self.stem(img2)
@@ -813,6 +1141,9 @@ class HybridFusionNet(nn.Module):
             t2 = b2.flatten(2).transpose(1, 2)
 
         z = self.cross_fuse(t1, t2)
+        self.last_focus_C1 = getattr(self.cross_fuse, "last_focus_C1", None)
+        self.last_quality_1 = getattr(self.cross_fuse, "last_quality_1", None)
+        self.last_quality_2 = getattr(self.cross_fuse, "last_quality_2", None)
         z = z.transpose(1, 2).contiguous().view(B, Cb, H, W)
         z = self.bottleneck_back(z)                 # (B,C,64,64)
 
@@ -820,12 +1151,21 @@ class HybridFusionNet(nn.Module):
         x = z
         x = self.up3(x)                             # 128
         x = self.dec3(torch.cat([x, s3_g], dim=1))
+        if B_full is not None:
+            B3 = F.interpolate(B_full, size=x.shape[-2:], mode="bilinear", align_corners=False)
+            x = self.bga3(x, B3)
 
         x = self.up2(x)                             # 256
         x = self.dec2(torch.cat([x, s2_g], dim=1))
+        if B_full is not None:
+            B2 = F.interpolate(B_full, size=x.shape[-2:], mode="bilinear", align_corners=False)
+            x = self.bga2(x, B2)
 
         x = self.up1(x)
         x = self.dec1(torch.cat([x, s1_g], dim=1))
+        if B_full is not None:
+            B1 = F.interpolate(B_full, size=x.shape[-2:], mode="bilinear", align_corners=False)
+            x = self.bga1(x, B1)
 
         x = self._apply_mask_refine(x, img1, img2)
         x = self._apply_mask_prior(x, M_full)

@@ -79,7 +79,7 @@ def parse_args():
 
     parser.add_argument(
         "--bottleneck-attn-mode",
-        choices=("pseudo", "true_cross"),
+        choices=("pseudo", "true_cross", "focus_competition"),
         default="pseudo",
     )
     parser.add_argument(
@@ -123,6 +123,48 @@ def parse_args():
         type=float,
         default=1.0,
         help="Edge cue strength for --mask-refine-mode edge.",
+    )
+    parser.add_argument(
+        "--boundary-attn-mode",
+        choices=("none", "spatial_only", "channel_only", "full"),
+        default="none",
+        help="Boundary-guided decoder attention mode. none keeps the current decoder unchanged.",
+    )
+    parser.add_argument(
+        "--boundary-attn-alpha",
+        type=float,
+        default=1.0,
+        help="Boundary gate modulation strength for BGDA.",
+    )
+    parser.add_argument(
+        "--boundary-attn-beta",
+        type=float,
+        default=0.5,
+        help="Boundary enhance conv output strength for BGDA.",
+    )
+    parser.add_argument(
+        "--boundary-attn-stages",
+        type=str,
+        default="dec1,dec2,dec3",
+        help="Which decoder levels to apply BGDA: all, none, dec1, dec2, dec3, or comma-separated.",
+    )
+    parser.add_argument(
+        "--focus-competition-mode",
+        choices=("energy", "learned", "hybrid"),
+        default="learned",
+        help="Focus-confidence computation mode for focus_competition bottleneck.",
+    )
+    parser.add_argument(
+        "--focus-competition-alpha",
+        type=float,
+        default=1.0,
+        help="Gating strength for focus-competition cross-attention.",
+    )
+    parser.add_argument(
+        "--focus-competition-residual",
+        choices=("pure", "direct"),
+        default="pure",
+        help="Residual form: pure (r=a-t) or direct (r=a).",
     )
 
     # 损失函数与权重。
@@ -249,6 +291,13 @@ def main():
         mask_prior_alpha=args.mask_prior_alpha,
         mask_refine_mode=args.mask_refine_mode,
         mask_refine_alpha=args.mask_refine_alpha,
+        boundary_attn_mode=args.boundary_attn_mode,
+        boundary_attn_alpha=args.boundary_attn_alpha,
+        boundary_attn_beta=args.boundary_attn_beta,
+        boundary_attn_stages=args.boundary_attn_stages,
+        focus_competition_mode=args.focus_competition_mode,
+        focus_competition_alpha=args.focus_competition_alpha,
+        focus_competition_residual=args.focus_competition_residual,
         use_deeplab=args.use_deeplab,
         deeplab_ckpt_path=args.deeplab_ckpt_path,
     ).to(device)
@@ -261,6 +310,9 @@ def main():
     print(f"Resolved feature attention: {model.feature_attn_stage_modes}")
     print(f"Mask prior mode: {args.mask_prior_mode} alpha={args.mask_prior_alpha}")
     print(f"Mask refine mode: {args.mask_refine_mode} alpha={args.mask_refine_alpha}")
+    print(f"Boundary attn mode: {args.boundary_attn_mode} alpha={args.boundary_attn_alpha} beta={args.boundary_attn_beta} stages={args.boundary_attn_stages}")
+    if args.bottleneck_attn_mode == "focus_competition":
+        print(f"Focus competition mode: {args.focus_competition_mode} alpha={args.focus_competition_alpha} residual={args.focus_competition_residual}")
 
     # 构建损失函数和优化器。
     criterion = build_criterion(args, device)
@@ -304,6 +356,13 @@ def main():
                 "mask_prior_alpha": args.mask_prior_alpha,
                 "mask_refine_mode": args.mask_refine_mode,
                 "mask_refine_alpha": args.mask_refine_alpha,
+                "boundary_attn_mode": args.boundary_attn_mode,
+                "boundary_attn_alpha": args.boundary_attn_alpha,
+                "boundary_attn_beta": args.boundary_attn_beta,
+                "boundary_attn_stages": args.boundary_attn_stages,
+                "focus_competition_mode": args.focus_competition_mode,
+                "focus_competition_alpha": args.focus_competition_alpha,
+                "focus_competition_residual": args.focus_competition_residual,
             },
             "semantic_prior": {
                 "use_semantic_prior": args.use_semantic_prior,

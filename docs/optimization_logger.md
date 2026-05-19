@@ -1094,7 +1094,7 @@ Entry 013 - Mask Refinement Before Mask Head
 
 Date: 2026-05-13
 
-Status: implemented, pending user experiments
+Status: tested, not adopted
 
 Design Alignment:
 
@@ -1158,18 +1158,526 @@ Manual Test Conclusion:
 
 ```text
 Run directories:
+mask_refine_none / mask_refine_residual / mask_refine_edge
 
 Best mask_refine_mode:
+none
 
 Best mask_refine_alpha:
+N/A
+
+Fused-image observation:
+No useful improvement observed.
+
+Mask boundary observation:
+No useful improvement observed.
+
+Mask fragmentation observation:
+No useful improvement observed.
+
+mask_stats.csv observation:
+
+Artifacts or instability:
+
+Initial decision:
+This optimization strategy is not adopted. Lightweight residual mask refinement
+and gradient-difference edge-guided mask refinement do not provide a meaningful
+gain in the current model.
+
+Next step:
+Stop optimizing the mask decision map through direct pre-mask-head refinement.
+Return to the remaining plan directions and prioritize changes that affect
+feature interaction / decoder feature quality rather than forcing the mask head.
+```
+
+---
+
+条目 014 - 聚焦边界感知解码器注意力 (BGDA)
+
+日期：2026-05-18
+
+状态：已实现，等待用户实验
+
+设计对齐性：
+
+- 本条目启动一个新的优化方向：聚焦/散焦边界伪影的边界感知注意力。
+- 之前的掩膜头级别修复（条目 011 mask_prior_mode、条目 012 mask 损失调整、条目 013 mask_refine_mode）均显示改进有限。
+- 本模块采用不同策略：在解码器内部进行多尺度边界感知特征精炼，而非在掩膜头处理。
+- 边界先验 B = |∇img1 - ∇img2| 是纯低级梯度差异线索，独立于 M_full（已在条目 011 中证明对直接掩膜引导无效）。
+- 先验 M 生成、Swin 先验偏置、瓶颈注意力、特征注意力、损失和融合公式保持不变。
+
+优化目标：
+
+通过在多个尺度上使解码器特征具有边界感知性，改进融合图像的聚焦/散焦边界质量。假设是：边界伪影产生是因为解码器特征缺乏显式的边界区域强调，在特征级（而非掩膜级）解决这个问题会更有效。
+
+与失败条目的关键设计差异：
+
+```
+条目 013 (mask_refine edge):  在掩膜头前单点边界注入 -> 无效
+条目 014 (BGDA):              在解码器内多尺度边界注意力 -> 待测试
+```
+
+变更文件：
+
+- src/models/hybrid_fusion_net.py
+- src/main.py
+- docs/optimization_logger.md
+
+新模块：BoundaryGuidedAttention
+
+```
+聚焦边界感知解码器注意力 (BGDA)
+
+输入：  x (B,C,H,W) 解码器特征，boundary_map B (B,1,H,W)
+输出：  x' (B,C,H,W) 边界增强特征
+
+模式：
+  spatial_only:
+    1. gate = sigmoid(conv(x))           -- 可学习空间门
+    2. b_gate = B * gate                 -- 边界先验 * 可学习门
+    3. b_feat = dwconv(x) + pwconv(x)    -- 深度可分离边界增强
+    4. x = x * (1 + alpha * b_gate) + beta * b_feat * b_gate
+
+  channel_only:
+    1. ch_attn = sigmoid(fc(pool(x)))    -- SE风格通道重标定
+    2. x = x * ch_attn
+
+  full:
+    spatial_only + channel_only 组合
+```
+
+插入位置：
+
+```
+解码器流程（每个解码器块之后）：
+  up3 -> dec3 -> [BGA @ 128x128]
+  up2 -> dec2 -> [BGA @ 256x256]
+  up1 -> dec1 -> [BGA @ 512x512]
+  -> mask_refine -> mask_prior -> mask_head
+```
+
+新 CLI 参数：
+
+```text
+--boundary-attn-mode none|spatial_only|channel_only|full
+--boundary-attn-alpha 1.0
+--boundary-attn-beta 0.5
+--boundary-attn-stages dec1,dec2,dec3|all|none|dec1,dec3 等
+```
+
+设计理由：
+
+1. 多尺度：边界存在于不同尺度；在每个解码器级（128->256->512）处理可逐步捕捉边界线索。
+2. 特征级（非掩膜级）：在掩膜头之前调制解码器特征，给掩膜头提供更好的边界感知输入，而非强制掩膜输出。
+3. 门控调制（非加法）：x * (1 + alpha * gate) 保留原始特征同时增强边界区域，避免对非边界区域的破坏。
+4. 独立于 M_full：使用纯梯度差异 |∇img1 - ∇img2|，直接突出聚焦边界，无需语义模型依赖。
+5. 深度可分离增强卷积：轻量级局部边界特征提取，参数成本最少（每个解码器级约 5K）。
+
+推荐的受控实验：
+
+保持当前接受的结构固定（true_cross 瓶颈 + 阶段特征注意力），然后对比：
+
+```powershell
+# 基线（无边界注意力）
+python src/main.py --experiment-name bga_none --train-dir dataset/train --val-dir dataset/val --test-dir dataset/test --img-size 512 --batch-size 2 --epochs 10 --bottleneck-attn-mode true_cross --feature-attn-config stage1:eca_spatial,stage2:multiscale,stage3:spatial,stage4:eca --boundary-attn-mode none
+
+# 在所有解码器级使用完整 BGDA
+python src/main.py --experiment-name bga_full_all --train-dir dataset/train --val-dir dataset/val --test-dir dataset/test --img-size 512 --batch-size 2 --epochs 10 --bottleneck-attn-mode true_cross --feature-attn-config stage1:eca_spatial,stage2:multiscale,stage3:spatial,stage4:eca --boundary-attn-mode full --boundary-attn-stages all
+
+# 纯空间 BGDA
+python src/main.py --experiment-name bga_spatial_all --train-dir dataset/train --val-dir dataset/val --test-dir dataset/test --img-size 512 --batch-size 2 --epochs 10 --bottleneck-attn-mode true_cross --feature-attn-config stage1:eca_spatial,stage2:multiscale,stage3:spatial,stage4:eca --boundary-attn-mode spatial_only --boundary-attn-stages all
+
+# 纯通道 BGDA
+python src/main.py --experiment-name bga_channel_all --train-dir dataset/train --val-dir dataset/val --test-dir dataset/test --img-size 512 --batch-size 2 --epochs 10 --bottleneck-attn-mode true_cross --feature-attn-config stage1:eca_spatial,stage2:multiscale,stage3:spatial,stage4:eca --boundary-attn-mode channel_only --boundary-attn-stages all
+```
+
+阶段位置消融（选择有前景模式后）：
+
+```powershell
+# 仅 dec1（全分辨率）
+python src/main.py --experiment-name bga_full_dec1 --bottleneck-attn-mode true_cross --feature-attn-config stage1:eca_spatial,stage2:multiscale,stage3:spatial,stage4:eca --boundary-attn-mode full --boundary-attn-stages dec1
+
+# dec2 + dec3（低分辨率）
+python src/main.py --experiment-name bga_full_dec23 --bottleneck-attn-mode true_cross --feature-attn-config stage1:eca_spatial,stage2:multiscale,stage3:spatial,stage4:eca --boundary-attn-mode full --boundary-attn-stages dec2,dec3
+```
+
+Alpha/Beta 消融（选择模式+阶段后）：
+
+```powershell
+python src/main.py --experiment-name bga_full_a05 --boundary-attn-mode full --boundary-attn-alpha 0.5
+python src/main.py --experiment-name bga_full_a20 --boundary-attn-mode full --boundary-attn-alpha 2.0
+python src/main.py --experiment-name bga_full_b10 --boundary-attn-mode full --boundary-attn-beta 1.0
+```
+
+预期观察：
+
+- spatial_only：应该锐化掩膜中的边界过渡，不影响非边界区域。门控机制确保边界先验仅在模型学到有用的地方起作用。
+- channel_only：可能改进哪些特征通道最相关于边界，但空间精度较低。
+- full：结合空间精度和通道级重标定；如果两个子模式都显示正向提示，是最佳候选。
+- none：控制基线用于比较。
+
+验证清单：
+
+- 前向传播适用于每个 boundary_attn_mode。
+- fused_image、mask、mask_logits 保持与之前相同的形状。
+- 训练元数据记录 boundary_attn_mode、boundary_attn_alpha、boundary_attn_beta、boundary_attn_stages。
+- 每次运行在 experiments/runs/ 下产生可比较的融合/掩码输出。
+- 边界图 B 可与 M_full 一起可视化用于诊断对比。
+
+人工测试结论：
+
+```text
+运行目录：
+
+最优 boundary_attn_mode：
+full
+
+最优 boundary_attn_stages：
+
+最优 boundary_attn_alpha：
+
+最优 boundary_attn_beta：
+
+融合图像观察：
+
+掩膜边界观察：
+full 模式能有效增加掩膜的边界精度。
+
+掩膜碎片化/灰色区域观察：
+
+边界图 B 与 M_full 对比：
+
+伪影或不稳定性：
+
+初步决策：
+spatial_only 和 channel_only 两个模式效果不佳。
+继续基于 full 模式进行阶段位置和参数消融。
+
+下一步：
+进行阶段位置消融（dec1 vs dec2,dec3 vs 组合）以及 alpha/beta 参数调优。
+```
+
+
+---
+
+Entry 015 - Focus-Competition Guided Cross-Attention (FCGCA)
+
+Date: 2026-05-18
+
+Status: implemented, pending user experiments
+
+Design Alignment:
+
+- This entry upgrades the bottleneck cross-attention from blind summation (a12+a21) to focus-competition gated injection.
+- The current true_cross mode does bidirectional cross-attention but simply sums a12 and a21 without considering which source image is more reliable at each spatial position.
+- This module introduces focus-competition confidence that gates cross-complementary residuals: defocused-source contributions are suppressed, focused-source contributions are enhanced.
+- Prior M generation, Swin prior bias, feature attention, boundary attention, loss, decoder, and fusion formula remain unchanged.
+
+Optimization Target:
+
+Prevent defocused-region features from contaminating the fused bottleneck representation through cross-attention. The key problem: in true_cross mode, a12 uses img2 features as V, but when img2 is defocused at position p, these features are unreliable - yet a12 is still added to the output. FCGCA suppresses a12 contribution at p by gating it with C2 (img2 focus confidence, which is low at p).
+
+Core Mechanism (4-step pipeline):
+
+Step 1 - Cross-Attention:
+  a12 = MHA(q=t1, k=t2, v=t2)   # img1 queries img2
+  a21 = MHA(q=t2, k=t1, v=t1)   # img2 queries img1
+
+Step 2 - Cross-Complementary Residual:
+  pure:   r12 = ResProj(a12 - t1)   # novel info img2 contributes
+          r21 = ResProj(a21 - t2)   # novel info img1 contributes
+  direct: r12 = ResProj(a12)        # full cross-attention output
+          r21 = ResProj(a21)
+
+Step 3 - Focus-Competition Confidence:
+  energy:  C1 = ||t1|| / (||t1|| + ||t2||)
+  learned: C1 = sigmoid(MLP(t1))           [DEFAULT]
+  hybrid:  C1 = 0.5*energy + 0.5*learned
+  C2 = 1 - C1
+
+Step 4 - Selective Injection:
+  z = (t1+t2)/2 + alpha * (C2 * r12 + C1 * r21)
+  z = LN(z + FFN(z))
+
+Interpretation: when img2 is defocused at position p, C2(p) ~ 0, so r12 (img2 contribution) is suppressed. When img1 is defocused, C1(p) ~ 0, so r21 (img1 contribution) is suppressed. The base (t1+t2)/2 keeps both branches self-features.
+
+Changed Files:
+
+- src/models/hybrid_fusion_net.py
+- src/main.py
+- docs/optimization_logger.md
+
+New Module: FocusCompetitionCrossFuse
+
+Located in bottleneck, replaces CrossAttentionFuse when bottleneck_attn_mode="focus_competition".
+
+New CLI Parameters:
+
+--bottleneck-attn-mode pseudo|true_cross|focus_competition
+--focus-competition-mode energy|learned|hybrid  (default learned)
+--focus-competition-alpha 1.0                     (gating strength)
+--focus-competition-residual pure|direct          (default pure)
+
+Design Rationale:
+
+1. Why residual (r = a - t) instead of directly gating a?
+   a12 includes t1 self-information (since q=t1). Gating a12 directly would scale both self and cross components together. The residual isolates the cross complement, making the gate semantics cleaner: "how much of img2 NOVEL information should we trust?"
+
+2. Why learned scorer as default?
+   Feature energy (||t||) is a reasonable focus proxy at stage4, but a learned scorer can adapt to dataset-specific focus patterns. hybrid mode provides a middle ground for ablation.
+
+3. Why (t1+t2)/2 as base?
+   Provides a stable self-feature baseline. The gated residuals are additive enhancements, not the primary representation.
+
+Paper Narrative:
+
+"The standard cross-attention fusion blindly aggregates bidirectional attention outputs without considering source reliability. In multi-focus fusion, when one image is defocused at a location, its feature tokens carry degraded information. We introduce a focus-competition confidence that is computed from the token features themselves via a lightweight learned scorer, and use it to gate the cross-complementary residuals. This ensures that only focused-source complementary information is injected into the fused bottleneck representation, preventing defocused contamination."
+
+Bottleneck Mode Ablation Chain:
+
+pseudo (flip-based, old baseline)
+  -> true_cross (separate t1/t2, blind a12+a21)
+    -> focus_competition (gated residual injection)
+
+Recommended Controlled Experiments:
+
+Keep all other settings fixed, compare the three bottleneck modes:
+
+# Baseline A: pseudo cross-attention
+python src/main.py --experiment-name bottleneck_pseudo --train-dir dataset/train --val-dir dataset/val --test-dir dataset/test --img-size 512 --batch-size 2 --epochs 10 --bottleneck-attn-mode pseudo --feature-attn-config stage1:eca_spatial,stage2:multiscale,stage3:spatial,stage4:eca --boundary-attn-mode none
+
+# Baseline B: true_cross (current accepted baseline, blind a12+a21)
+python src/main.py --experiment-name bottleneck_true_cross --train-dir dataset/train --val-dir dataset/val --test-dir dataset/test --img-size 512 --batch-size 2 --epochs 10 --bottleneck-attn-mode true_cross --feature-attn-config stage1:eca_spatial,stage2:multiscale,stage3:spatial,stage4:eca --boundary-attn-mode none
+
+# Experimental: focus_competition (learned scorer, pure residual)
+python src/main.py --experiment-name bottleneck_fc_gca --train-dir dataset/train --val-dir dataset/val --test-dir dataset/test --img-size 512 --batch-size 2 --epochs 10 --bottleneck-attn-mode focus_competition --focus-competition-mode learned --focus-competition-alpha 1.0 --focus-competition-residual pure --feature-attn-config stage1:eca_spatial,stage2:multiscale,stage3:spatial,stage4:eca --boundary-attn-mode none
+
+Focus Mode Ablation (after confirming focus_competition > true_cross):
+
+python src/main.py --experiment-name fc_gca_energy --bottleneck-attn-mode focus_competition --focus-competition-mode energy --feature-attn-config stage1:eca_spatial,stage2:multiscale,stage3:spatial,stage4:eca --boundary-attn-mode none
+python src/main.py --experiment-name fc_gca_learned --bottleneck-attn-mode focus_competition --focus-competition-mode learned --feature-attn-config stage1:eca_spatial,stage2:multiscale,stage3:spatial,stage4:eca --boundary-attn-mode none
+python src/main.py --experiment-name fc_gca_hybrid --bottleneck-attn-mode focus_competition --focus-competition-mode hybrid --feature-attn-config stage1:eca_spatial,stage2:multiscale,stage3:spatial,stage4:eca --boundary-attn-mode none
+
+Residual Mode Ablation:
+
+python src/main.py --experiment-name fc_gca_pure --bottleneck-attn-mode focus_competition --focus-competition-residual pure --feature-attn-config stage1:eca_spatial,stage2:multiscale,stage3:spatial,stage4:eca --boundary-attn-mode none
+python src/main.py --experiment-name fc_gca_direct --bottleneck-attn-mode focus_competition --focus-competition-residual direct --feature-attn-config stage1:eca_spatial,stage2:multiscale,stage3:spatial,stage4:eca --boundary-attn-mode none
+
+Alpha Ablation:
+
+python src/main.py --experiment-name fc_gca_a05 --bottleneck-attn-mode focus_competition --focus-competition-alpha 0.5 --feature-attn-config stage1:eca_spatial,stage2:multiscale,stage3:spatial,stage4:eca --boundary-attn-mode none
+python src/main.py --experiment-name fc_gca_a20 --bottleneck-attn-mode focus_competition --focus-competition-alpha 2.0 --feature-attn-config stage1:eca_spatial,stage2:multiscale,stage3:spatial,stage4:eca --boundary-attn-mode none
+
+Expected Observations:
+
+- focus_competition vs true_cross: Should show reduced single-image bias in mask, more accurate region selection, and fewer defocused artifacts in fused images.
+- learned vs energy: Learned scorer should adapt better to the specific dataset; energy provides a parameter-free baseline.
+- pure vs direct: Pure residual should give cleaner gating semantics; direct may retain more information but with less interpretable gating.
+- Alpha sweep: alpha=0 reduces to (t1+t2)/2 baseline; alpha too high may over-suppress valid cross-attention.
+
+Validation Checklist:
+
+- Forward pass works for all three bottleneck modes.
+- FocusCompetitionCrossFuse maintains same input/output shapes as CrossAttentionFuse.
+- Training metadata records focus_competition_mode, focus_competition_alpha, focus_competition_residual.
+- Each run produces comparable fused/mask outputs.
+- Focus confidence C1/C2 can be visualized for diagnostic purposes.
+
+Manual Test Conclusion:
+
+```text
+Run directories:
+
+Best bottleneck_attn_mode:
+
+Best focus_competition_mode:
+
+Best focus_competition_residual:
+
+Best focus_competition_alpha:
 
 Fused-image observation:
 
-Mask boundary observation:
+Mask observation (bias, fragmentation, boundary):
 
-Mask fragmentation observation:
+Focus confidence C1 visualization:
 
-mask_stats.csv observation:
+Comparison with true_cross baseline:
+
+Artifacts or instability:
+
+Initial decision:
+
+Next step:
+```
+
+
+---
+Entry 015-a — Learned Scorer Redesign (pairwise comparison fix)
+
+Date: 2026-05-18
+
+Status: implemented, pending re-test
+
+Root Cause:
+
+The original learned scorer only received t1 as input and derived C2 = 1 - C1,
+without ever seeing t2. This made it a single-branch confidence estimator rather
+than a two-branch focus-competition scorer. It learned to rate img1 feature
+activity in isolation, not to compare which image is more focused at each position.
+
+Fix:
+
+Redesigned the scorer to take pairwise features as input:
+
+  pairwise = [t1, t2, t1-t2, t1*t2]   (B, L, 4*dim)
+
+  scorer architecture:
+    Linear(4*dim -> dim/2) -> LN -> ReLU
+    -> Linear(dim/2 -> dim/8) -> LN -> ReLU
+    -> Linear(dim/8 -> 1)
+
+This lets the scorer explicitly compare both branches at each spatial position.
+The subtraction term (t1-t2) directly encodes per-position differences, and the
+multiplication term (t1*t2) captures co-activation patterns.
+
+The scorer is now shared between learned and hybrid modes. Energy mode remains
+unchanged (parameter-free pairwise comparison via L2 norm ratio).
+
+Also exposed self.last_focus_C1 at the model level for diagnostic visualisation
+of the focus-competition confidence map.
+
+Re-test commands (same as before, but with the fixed scorer):
+
+python src/main.py --experiment-name bottleneck_fc_gca_v2 --train-dir dataset/train --val-dir dataset/val --test-dir dataset/test --img-size 512 --batch-size 2 --epochs 10 --bottleneck-attn-mode focus_competition --focus-competition-mode learned --focus-competition-alpha 1.0 --focus-competition-residual pure --feature-attn-config stage1:eca_spatial,stage2:multiscale,stage3:spatial,stage4:eca --boundary-attn-mode none
+
+python src/main.py --experiment-name fc_gca_hybrid_v2 --train-dir dataset/train --val-dir dataset/val --test-dir dataset/test --img-size 512 --batch-size 2 --epochs 10 --bottleneck-attn-mode focus_competition --focus-competition-mode hybrid --focus-competition-alpha 1.0 --focus-competition-residual pure --feature-attn-config stage1:eca_spatial,stage2:multiscale,stage3:spatial,stage4:eca --boundary-attn-mode none
+
+
+---
+
+Entry 015-b — FocusCompetitionCrossFuse v2: Source-Quality V-Gating Redesign
+
+Date: 2026-05-19
+
+Status: implemented, pending re-test
+
+Iteration Summary (v1 → v2):
+
+The v1 FocusCompetitionCrossFuse (Entry 015/015-a) used output-side zero-sum competition
+gating (C1+C2=1, gate r12 by C2, gate r21 by C1).  User tests showed poor results.
+Root-cause analysis identified three structural flaws:
+
+Flaw 1 — Spatial misalignment between local gate and global attention:
+  r12[p] = sum_q attn(p→q) * t2[q]   (aggregates ALL positions in t2)
+  But gating used C2[p]               (only looks at position p)
+  → A focused token at position q could contribute useful info to r12[p],
+    yet C2[p] suppressed it because position p happened to be defocused.
+
+Flaw 2 — Zero-sum competition constraint (C1+C2=1):
+  Forces a "winner" at every position, which is physically incorrect for
+  boundary zones (both partly focused) and textureless regions (neither).
+
+Flaw 3 — Output-side gating (gate after attention aggregation):
+  Defocused tokens' values already participated in the attention weighted sum
+  before the gate tried to suppress them — "filtering after contamination."
+
+v2 Redesign — Source-Quality V-Gating:
+
+Core change: move gating from the OUTPUT side to the INPUT side of cross-attention,
+and replace zero-sum pairwise competition with independent per-branch quality scoring.
+
+Old pipeline (v1):
+  1. a12 = MHA(q=t1, k=t2, v=t2)        ← unfiltered
+  2. C1 = scorer(t1,t2), C2 = 1-C1      ← zero-sum competition
+  3. z = (t1+t2)/2 + alpha*(C2*r12 + C1*r21)  ← output-side gate
+
+New pipeline (v2):
+  1. Q1 = quality(t1), Q2 = quality(t2)  ← independent, shared scorer
+  2. V2' = t2 * Q2, V1' = t1 * Q1       ← INPUT-side gate on values
+  3. a12 = MHA(q=t1, k=t2, v=V2')       ← attention on quality-filtered V
+  4. z = (t1+t2)/2 + alpha*(r12 + r21)   ← no output gate needed
+
+Key design changes:
+
+| Aspect            | v1 (output-gate)              | v2 (source V-gate)               |
+|-------------------|-------------------------------|----------------------------------|
+| Gate location     | After attention (on r12/r21)  | Before attention (on V)          |
+| Score type        | Pairwise competition (C1+C2=1)| Independent quality (Q1, Q2)     |
+| Scorer input      | [t1,t2,t1-t2,t1*t2] (4*dim)  | t (single branch, dim)           |
+| Scorer params     | ~100K (pairwise MLP)          | ~25K (per-branch MLP, shared)    |
+| Gradient signal   | Through output gate only      | Through attention V directly      |
+| Diagnostic output | last_focus_C1 (competition)   | last_quality_1, last_quality_2   |
+
+Why V-gating solves the spatial alignment problem:
+
+  In cross-attention, a source token at position q contributes to ALL query
+  positions through its value v[q], weighted by attention scores.
+
+  Output gate:  z[p] += C[p] * r[p]           ← local gate on globally-aggregated output
+  Source V-gate: v'[q] = Q[q] * v[q]          ← quality-gate the source BEFORE aggregation
+
+  If t2[q] is defocused (low quality), v'[q] ≈ 0 for ALL queries — globally consistent.
+  If t2[q] is focused (high quality), v'[q] ≈ v[q] — full contribution to all queries.
+
+Why independent quality beats zero-sum competition:
+
+  Q1[p] and Q2[p] are computed independently by the SAME scorer.
+  - Boundary zone:  Q1≈0.6, Q2≈0.5  → both contribute partially ✓
+  - Background:     Q1≈0.1, Q2≈0.1  → both suppressed ✓
+  - Clear img1 win: Q1≈0.9, Q2≈0.2  → natural asymmetry ✓
+
+Changed Files:
+
+- src/models/hybrid_fusion_net.py  (FocusCompetitionCrossFuse class rewritten)
+- docs/optimization_logger.md       (this entry)
+
+CLI Interface:
+
+UNCHANGED — all existing commands work as before:
+  --bottleneck-attn-mode focus_competition
+  --focus-competition-mode energy|learned|hybrid
+  --focus-competition-alpha 1.0
+  --focus-competition-residual pure|direct
+
+Re-test Commands:
+
+# v2 energy (normalised L2 norm per sample, no learned params)
+python src/main.py --experiment-name fc_v2_energy --train-dir dataset/train --val-dir dataset/val --test-dir dataset/test --img-size 512 --batch-size 2 --epochs 10 --bottleneck-attn-mode focus_competition --focus-competition-mode energy --focus-competition-alpha 1.0 --focus-competition-residual pure --feature-attn-config stage1:eca_spatial,stage2:multiscale,stage3:spatial,stage4:eca --boundary-attn-mode none
+
+# v2 learned (MLP quality scorer, shared weights)
+python src/main.py --experiment-name fc_v2_learned --train-dir dataset/train --val-dir dataset/val --test-dir dataset/test --img-size 512 --batch-size 2 --epochs 10 --bottleneck-attn-mode focus_competition --focus-competition-mode learned --focus-competition-alpha 1.0 --focus-competition-residual pure --feature-attn-config stage1:eca_spatial,stage2:multiscale,stage3:spatial,stage4:eca --boundary-attn-mode none
+
+# v2 hybrid (energy + learned)
+python src/main.py --experiment-name fc_v2_hybrid --train-dir dataset/train --val-dir dataset/val --test-dir dataset/test --img-size 512 --batch-size 2 --epochs 10 --bottleneck-attn-mode focus_competition --focus-competition-mode hybrid --focus-competition-alpha 1.0 --focus-competition-residual pure --feature-attn-config stage1:eca_spatial,stage2:multiscale,stage3:spatial,stage4:eca --boundary-attn-mode none
+
+# Baseline comparison: true_cross (no gating)
+python src/main.py --experiment-name bottleneck_true_cross --train-dir dataset/train --val-dir dataset/val --test-dir dataset/test --img-size 512 --batch-size 2 --epochs 10 --bottleneck-attn-mode true_cross --feature-attn-config stage1:eca_spatial,stage2:multiscale,stage3:spatial,stage4:eca --boundary-attn-mode none
+
+Expected Improvements over v1:
+
+- energy mode should provide a stable, parameter-free quality baseline (per-sample
+  L2 norm normalisation gives consistent range across batches).
+- learned mode's gradient now flows through attention V directly (stronger signal),
+  and the single-branch scorer is lighter (25K vs 100K) with less overfitting risk.
+- No more forced zero-sum → boundary zones should show smoother transitions.
+- Q1/Q2 maps (via last_quality_1/2) can be visualised to verify that the scorer
+  learns physically meaningful focus quality, not just feature activity.
+
+Manual Test Conclusion:
+
+```text
+Run directories:
+
+Best focus_mode (v2):
+
+Q1/Q2 visualisation (does the scorer learn focus?):
+
+Fused-image comparison (v2 vs true_cross):
+
+Mask comparison (v2 vs true_cross):
+
+Comparison with v1 (was v2 better than v1?):
 
 Artifacts or instability:
 
