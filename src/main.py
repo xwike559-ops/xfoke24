@@ -173,6 +173,8 @@ def parse_args():
     # ImprovedFusionLoss 参数：细节、结构相似性、mask 二值化、mask 平滑。
     parser.add_argument("--w-detail", type=float, default=2.0)
     parser.add_argument("--w-ssim", type=float, default=0.5)
+    parser.add_argument("--w-struct", type=float, default=0.0,
+                        help="Phase A: mask-aligned gradient structural fidelity weight.")
     parser.add_argument("--w-mask-bin", type=float, default=0.05)
     parser.add_argument("--w-mask-tv", type=float, default=0.02)
     # StableFusionLoss 参数：梯度、强度、mask 正则。
@@ -206,6 +208,7 @@ def build_criterion(args, device):
     return ImprovedFusionLoss(
         w_detail=args.w_detail,
         w_ssim=args.w_ssim,
+        w_struct=args.w_struct,
         w_mask_bin=args.w_mask_bin,
         w_mask_tv=args.w_mask_tv,
         gaussian_ksize=5,
@@ -380,6 +383,11 @@ def main():
             "loss": {
                 "name": criterion.__class__.__name__,
                 "hparams": module_hparams(criterion),
+                "w_detail": args.w_detail,
+                "w_ssim": args.w_ssim,
+                "w_struct": args.w_struct,
+                "w_mask_bin": args.w_mask_bin,
+                "w_mask_tv": args.w_mask_tv,
             },
             "outputs": {
                 "checkpoint": str(checkpoint_path),

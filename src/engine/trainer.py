@@ -17,7 +17,7 @@ def train_model(model, train_loader, val_loader, criterion,
 
             fused, mask, _ = model(img1, img2)
 
-            loss, l_detail, l_ssim, l_bin, l_tv = criterion(img1, img2, fused, mask)
+            loss, l_detail, l_ssim, l_struct, l_bin, l_tv = criterion(img1, img2, fused, mask)
 
             if torch.isnan(loss):
                 raise RuntimeError("NaN detected in loss")
@@ -30,13 +30,15 @@ def train_model(model, train_loader, val_loader, criterion,
             optimizer.step()
 
             total_loss += loss.item()
-            pbar.set_postfix({
+            postfix = {
                 "Loss": f"{loss.item():.4f}",
                 "detail": f"{l_detail.item():.4f}",
                 "ssim": f"{l_ssim.item():.4f}",
+                "struct": f"{l_struct.item():.4f}",
                 "bin": f"{l_bin.item():.4f}",
                 "tv": f"{l_tv.item():.4f}"
-            })
+            }
+            pbar.set_postfix(postfix)
 
         avg_loss = total_loss / len(train_loader)
         print(f"Epoch {epoch+1} Train Loss: {avg_loss:.4f}")
@@ -49,7 +51,7 @@ def train_model(model, train_loader, val_loader, criterion,
                 img1 = img1.to(device)
                 img2 = img2.to(device)
                 fused, mask, _ = model(img1, img2)
-                loss, _, _, _,_ = criterion(img1, img2, fused, mask)
+                loss, _, _, _, _, _ = criterion(img1, img2, fused, mask)
                 val_loss += loss.item()
         val_loss /= len(val_loader)
         print(f"Epoch {epoch+1} Val Loss: {val_loss:.4f}")

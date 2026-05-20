@@ -5,31 +5,40 @@ import torch.nn.functional as F
 
 class ImprovedFusionLoss(nn.Module):
     """
-    可直接替换你当前 StableFusionLoss 的改进版（适合 Lytro）：
+    Unsupervised fusion loss for mask-driven multi-focus image fusion.
 
-    L = λd * L_detail(LoG) + λs * (1-SSIM(fused, target_soft))
-        + λb * mean(mask*(1-mask)) + λtv * TV(mask)
+    L = w_detail * L_detail(LoG)
+      + w_ssim   * (1 - SSIM(fused, target_soft))
+      + w_struct * L_struct        [Phase A — mask-aligned gradient fidelity]
+      + w_bin    * L_mask_bin
+      + w_tv     * L_mask_tv
 
-    兼容你的训练调用方式：
-        loss, l_detail, l_ssim, l_bin, l_tv = criterion(img1, img2, fused, mask)
+    Phase A — Image-Derived Focus-Weighted Gradient Fidelity (w_struct):
+      w = |LoG(img1)| / (|LoG(img1)| + |LoG(img2)| + ε)   [focus measure, mask-independent]
+      target_struct = w·img1 + (1-w)·img2
+      L_struct = || ∇fused - ∇target_struct ||_1
 
-    说明：
-    - LoG：用固定高斯平滑 + 拉普拉斯实现（可微、无参数）
-    - target_soft：用清晰度权重（|LoG|）在像素级构建软目标
-    - SSIM：实现了一个稳定版本（默认 11x11 高斯窗）
-    - TV(mask)：让 mask 空间更连续，减少碎片/毛刺
+      The structural target uses w (LoG-ratio focus measure), NOT the model
+      mask M.  This is essential: if M were used for the target, fused == target
+      holds identically and L_struct is always zero regardless of mask quality.
+      Using the image-derived w breaks this tautology while providing a stable
+      structural reference in the gradient domain.
+
+    Compatible with existing training call:
+        loss, l_detail, l_ssim, l_struct, l_bin, l_tv = criterion(img1, img2, fused, mask)
     """
 
     def __init__(
         self,
         w_detail: float = 1.0,
         w_ssim: float = 0.5,
+        w_struct: float = 0.0,
         w_mask_bin: float = 0.05,
         w_mask_tv: float = 0.1,
-        # LoG相关
+        # LoG
         gaussian_ksize: int = 5,
         gaussian_sigma: float = 1.0,
-        # SSIM相关
+        # SSIM
         ssim_ksize: int = 11,
         ssim_sigma: float = 1.5,
         data_range: float = 1.0,
@@ -38,27 +47,37 @@ class ImprovedFusionLoss(nn.Module):
         super().__init__()
         self.w_detail = w_detail
         self.w_ssim = w_ssim
+        self.w_struct = w_struct
         self.w_mask_bin = w_mask_bin
         self.w_mask_tv = w_mask_tv
         self.data_range = data_range
         self.eps = eps
 
-        # 固定高斯核（LoG用）
-        gk = self._build_gaussian_kernel2d(gaussian_ksize, gaussian_sigma)  # (1,1,k,k)
+        # Fixed Gaussian kernel (for LoG)
+        gk = self._build_gaussian_kernel2d(gaussian_ksize, gaussian_sigma)
         self.register_buffer("gaussian_kernel", gk)
 
-        # 固定拉普拉斯核（3x3）
+        # Fixed Laplacian kernel (3x3)
         lap = torch.tensor([[0, 1, 0],
                             [1, -4, 1],
                             [0, 1, 0]], dtype=torch.float32)
         self.register_buffer("laplacian_kernel", lap.view(1, 1, 3, 3))
 
-        # SSIM高斯窗
+        # Sobel kernels for gradient magnitude (Phase A)
+        sobel_x = torch.tensor([[-1, 0, 1],
+                                [-2, 0, 2],
+                                [-1, 0, 1]], dtype=torch.float32)
+        sobel_y = torch.tensor([[-1, -2, -1],
+                                [0,  0,  0],
+                                [1,  2,  1]], dtype=torch.float32)
+        self.register_buffer("sobel_x", sobel_x.view(1, 1, 3, 3))
+        self.register_buffer("sobel_y", sobel_y.view(1, 1, 3, 3))
+
+        # SSIM Gaussian window
         ssim_w = self._build_gaussian_kernel2d(ssim_ksize, ssim_sigma)
         self.register_buffer("ssim_window", ssim_w)
 
-        # SSIM常数（按经典定义）
-        # C1=(K1*L)^2, C2=(K2*L)^2, 其中L=data_range
+        # SSIM constants
         K1, K2 = 0.01, 0.03
         self.C1 = (K1 * data_range) ** 2
         self.C2 = (K2 * data_range) ** 2
@@ -140,6 +159,20 @@ class ImprovedFusionLoss(nn.Module):
         dw = torch.abs(m[:, :, :, 1:] - m[:, :, :, :-1]).mean()
         return dh + dw
 
+    def _grad_mag(self, x: torch.Tensor) -> torch.Tensor:
+        """
+        Per-pixel Sobel gradient magnitude, averaged over RGB channels.
+        x: (B,3,H,W) → returns (B,1,H,W)
+        """
+        B, C, H, W = x.shape
+        # apply sobel per channel
+        kx = self.sobel_x.repeat(C, 1, 1, 1)  # (C,1,3,3)
+        ky = self.sobel_y.repeat(C, 1, 1, 1)
+        gx = F.conv2d(x, kx, padding=1, groups=C)
+        gy = F.conv2d(x, ky, padding=1, groups=C)
+        gm = torch.sqrt(gx * gx + gy * gy + self.eps)  # (B,C,H,W)
+        return gm.mean(dim=1, keepdim=True)  # (B,1,H,W)
+
     def forward(self, img1: torch.Tensor, img2: torch.Tensor, fused: torch.Tensor, mask: torch.Tensor):
         """
         img1,img2,fused: (B,3,H,W) in [0,1]
@@ -173,11 +206,24 @@ class ImprovedFusionLoss(nn.Module):
         # ---------- 4) mask TV smoothness ----------
         loss_mask_tv = self._tv_loss(mask)
 
+        # ---------- 5) Phase A: image-derived focus-weighted gradient fidelity ----------
+        # w is the LoG-ratio focus measure (line 200), independent of the model mask.
+        # target_struct uses w (not M) so the structural reference is mask-independent,
+        # breaking the tautology that caused L_struct to be identically zero.
+        if self.w_struct > 0.0:
+            target_struct = w.detach() * img1 + (1.0 - w.detach()) * img2
+            grad_f = self._grad_mag(fused)          # (B,1,H,W)
+            grad_t = self._grad_mag(target_struct)  # (B,1,H,W)
+            loss_struct = F.l1_loss(grad_f, grad_t)
+        else:
+            loss_struct = torch.tensor(0.0, device=fused.device)
+
         total_loss = (
             self.w_detail * loss_detail
             + self.w_ssim * loss_ssim
+            + self.w_struct * loss_struct
             + self.w_mask_bin * loss_mask_bin
             + self.w_mask_tv * loss_mask_tv
         )
 
-        return total_loss, loss_detail, loss_ssim, loss_mask_bin, loss_mask_tv
+        return total_loss, loss_detail, loss_ssim, loss_struct, loss_mask_bin, loss_mask_tv

@@ -1685,3 +1685,179 @@ Initial decision:
 
 Next step:
 ```
+
+
+---
+
+Entry 016 — Phase A: Mask-Aligned Gradient Structural Fidelity Loss
+
+Date: 2026-05-19
+
+Status: implemented, pending user experiments
+
+Design Alignment:
+
+- This entry starts Step 5 (loss function optimisation) from plan_big.md.
+- Previous loss-related work: Entry 012 (mask bin/TV weight tuning) showed limited improvement.
+- This is Phase A of a three-phase loss optimisation plan.
+
+Root-Cause Analysis:
+
+The original ImprovedFusionLoss contained a logical contradiction:
+
+  Model mechanism:   fused = M_model * img1 + (1-M_model) * img2
+  SSIM supervision:  target = w_LoG * img1 + (1-w_LoG) * img2
+
+When the learned mask M_model disagrees with the hand-crafted LoG-ratio weight
+w_LoG, the SSIM loss pulls fused toward w_LoG's version, potentially overriding
+the model's own decision.  The supervision source (LoG heuristic) and the fusion
+mechanism (learned mask) are not logically aligned.
+
+Phase A Fix — L_struct:
+
+  L_struct = mean(M * |grad(fused) - grad(img1)| + (1-M) * |grad(fused) - grad(img2)|)
+
+  where grad(.) is Sobel gradient magnitude averaged over RGB channels.
+
+Gate semantics:
+  M -> 1:  L_struct pushes grad(fused) toward grad(img1)  (consistent with mask)
+  M -> 0:  L_struct pushes grad(fused) toward grad(img2)  (consistent with mask)
+  M ~ 0.5: penalises grey-mask pixels where img1 and img2 differ structurally,
+           providing image-weighted binarisation pressure strongest at focus boundaries.
+
+  Since fused = M*img1 + (1-M)*img2:
+    M=1:  |grad(fused) - grad(img1)| = 0  (perfect, no penalty)
+    M=0:  |grad(fused) - grad(img2)| = 0  (perfect, no penalty)
+    M=0.5: both terms contribute, weighted by |grad(img1) - grad(img2)|
+
+Mathematical relationship to L_bin:
+  L_struct simplifies to 2 * M*(1-M) * |grad(img1) - grad(img2)|,
+  which is L_bin weighted by the structural difference between the two images.
+  This means L_struct applies STRONGER binarisation pressure exactly where the
+  images differ most — at focus boundaries — which is where decisive mask
+  values matter most for Lytro's gradual defocus transitions.
+
+Important: the OLD L_ssim is preserved and can be disabled via --w-ssim 0.
+This allows clean ablation: w_struct vs w_ssim vs both.
+
+Changed Files:
+
+- src/losses/ImprovedFusionLoss.py  (added Sobel kernels, _grad_mag(), w_struct, loss_struct)
+- src/engine/trainer.py              (updated unpacking: 5 -> 6 return values, added struct to tqdm)
+- src/main.py                        (added --w-struct CLI arg, metadata)
+- docs/optimization_logger.md        (this entry)
+
+New CLI Parameter:
+
+--w-struct 0.0  (Phase A mask-aligned gradient structural fidelity, default off)
+
+Return signature change (BACKWARD INCOMPATIBLE — re-save checkpoints if needed):
+
+  OLD: loss, l_detail, l_ssim, l_bin, l_tv = criterion(...)
+  NEW: loss, l_detail, l_ssim, l_struct, l_bin, l_tv = criterion(...)
+
+Phase A Experiment Commands:
+
+# Baseline (current loss, w_struct=0, w_ssim=0.5)
+python src/main.py --experiment-name loss_baseline --train-dir dataset/train --val-dir dataset/val --test-dir dataset/test --img-size 512 --batch-size 2 --epochs 10 --bottleneck-attn-mode true_cross --feature-attn-config stage1:eca_spatial,stage2:multiscale,stage3:spatial,stage4:eca --boundary-attn-mode none --w-struct 0.0 --w-ssim 0.5
+
+# Phase A only (replace SSIM with struct, w_struct=0.3, w_ssim=0)
+python src/main.py --experiment-name loss_struct_only --train-dir dataset/train --val-dir dataset/val --test-dir dataset/test --img-size 512 --batch-size 2 --epochs 10 --bottleneck-attn-mode true_cross --feature-attn-config stage1:eca_spatial,stage2:multiscale,stage3:spatial,stage4:eca --boundary-attn-mode none --w-struct 0.3 --w-ssim 0.0
+
+# Phase A + SSIM (both active, w_struct=0.3, w_ssim=0.5)
+python src/main.py --experiment-name loss_struct_ssim --train-dir dataset/train --val-dir dataset/val --test-dir dataset/test --img-size 512 --batch-size 2 --epochs 10 --bottleneck-attn-mode true_cross --feature-attn-config stage1:eca_spatial,stage2:multiscale,stage3:spatial,stage4:eca --boundary-attn-mode none --w-struct 0.3 --w-ssim 0.5
+
+# w_struct weight sweep (after confirming Phase A is beneficial)
+python src/main.py --experiment-name loss_struct_w01 --bottleneck-attn-mode true_cross --feature-attn-config stage1:eca_spatial,stage2:multiscale,stage3:spatial,stage4:eca --boundary-attn-mode none --w-struct 0.1 --w-ssim 0.0
+python src/main.py --experiment-name loss_struct_w05 --bottleneck-attn-mode true_cross --feature-attn-config stage1:eca_spatial,stage2:multiscale,stage3:spatial,stage4:eca --boundary-attn-mode none --w-struct 0.5 --w-ssim 0.0
+
+Manual Test Conclusion:
+
+```text
+Run directories:
+
+Best loss configuration:
+
+Fused-image observation (struct vs baseline):
+
+Mask observation (boundary sharpness, fragmentation):
+
+L_struct training curve:
+
+Comparison with old SSIM:
+
+Initial decision:
+
+Next step (Phase B or other):
+```
+
+
+---
+Entry 016-a — Phase A Fix: Image-Derived Focus Target (tautology fix)
+
+Date: 2026-05-19
+
+Status: fixed, pending re-test
+
+Root Cause:
+
+  The original L_struct used M (model mask) in the structural target:
+
+    L_struct = mean(M * |grad_f - grad_1| + (1-M) * |grad_f - grad_2|)
+
+  Since fused = M*img1 + (1-M)*img2 by construction:
+
+    M=0 => fused=img2 => grad_f=grad_2 => loss=0
+    M=1 => fused=img1 => grad_f=grad_1 => loss=0
+    M=any => fused = M*img1+(1-M)*img2
+             grad(fused) = M*grad(img1) + (1-M)*grad(img2) + img1*grad(M) - img2*grad(M)
+             This does NOT exactly equal M*grad(img1) + (1-M)*grad(img2) when M has spatial variation.
+
+  However, the mask term |grad_f - grad_1| is weighted by M itself: when M -> 0 the
+  penalty on |grad_f - grad_1| vanishes, and when M -> 1 the penalty on |grad_f - grad_2|
+  vanishes.  The loss signal collapses as the mask becomes decisive, creating a
+  self-weakening gradient that the model exploits by driving M to uniform 0 or 1.
+
+Fix:
+
+  Replace mask-weighted per-source fidelity with an image-derived focus-weighted target
+  that is INDEPENDENT of the current mask M:
+
+    w = |LoG(img1)| / (|LoG(img1)| + |LoG(img2)| + eps)   [reused from L_ssim / L_detail path]
+    target_struct = w * img1 + (1-w) * img2
+    L_struct = || grad(fused) - grad(target_struct) ||_1
+
+  w is computed from fixed-kernel LoG responses (no learnable parameters), so
+  target_struct is naturally detached from the mask.  The gradient flows:
+
+    L_struct -> grad(fused) -> fused = M*img1 + (1-M)*img2 -> M
+
+  pushing M toward producing fused images whose gradient structure matches the
+  focus-weighted reference, without the self-weakening tautology.
+
+Changed Files:
+
+- src/losses/ImprovedFusionLoss.py  (L_struct formula + docstring)
+
+CLI interface unchanged.  Re-run the same experiment commands.
+
+
+---
+
+Entry 016-b — Phase A Accepted Configuration
+
+Date: 2026-05-19
+
+Status: accepted, w_ssim=0.2 + w_struct=0.3 selected
+
+The Phase A experiment found that replacing the old SSIM weight (0.5) with a
+combination of reduced SSIM (0.2) and the new L_struct (0.3) improves results.
+
+Accepted configuration:
+  w_detail   = 2.0   (unchanged)
+  w_ssim     = 0.2   (reduced from 0.5)
+  w_struct   = 0.3   (new — Phase A image-derived focus-weighted gradient fidelity)
+  w_mask_bin = 0.05  (unchanged)
+  w_mask_tv  = 0.02  (unchanged)
+
+Next: Phase B — Edge-Aware TV Loss.
