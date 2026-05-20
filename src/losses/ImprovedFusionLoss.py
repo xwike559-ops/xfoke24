@@ -18,14 +18,15 @@ class ImprovedFusionLoss(nn.Module):
       target_struct = w·img1 + (1-w)·img2
       L_struct = || ∇fused - ∇target_struct ||_1
 
-      The structural target uses w (LoG-ratio focus measure), NOT the model
-      mask M.  This is essential: if M were used for the target, fused == target
-      holds identically and L_struct is always zero regardless of mask quality.
-      Using the image-derived w breaks this tautology while providing a stable
-      structural reference in the gradient domain.
+    Phase B — Edge-Aware Mask TV (w_tv_edge):
+      ω(p) = exp(-|∇img1(p) - ∇img2(p)| / σ)
+      L_tv_edge = mean(ω · (|∇h M| + |∇w M|))
+
+      At focus boundaries (|∇I1-∇I2| large)  → ω ≈ 0 → reduced TV penalty → sharp transitions allowed.
+      At flat / uniform regions (|∇I1-∇I2| small) → ω ≈ 1 → full TV penalty → smooth mask.
 
     Compatible with existing training call:
-        loss, l_detail, l_ssim, l_struct, l_bin, l_tv = criterion(img1, img2, fused, mask)
+        loss, l_detail, l_ssim, l_struct, l_tv_edge, l_bin, l_tv = criterion(...)
     """
 
     def __init__(
@@ -33,6 +34,8 @@ class ImprovedFusionLoss(nn.Module):
         w_detail: float = 1.0,
         w_ssim: float = 0.5,
         w_struct: float = 0.0,
+        w_grad: float = 0.0,
+        w_tv_edge: float = 0.0,
         w_mask_bin: float = 0.05,
         w_mask_tv: float = 0.1,
         # LoG
@@ -41,6 +44,8 @@ class ImprovedFusionLoss(nn.Module):
         # SSIM
         ssim_ksize: int = 11,
         ssim_sigma: float = 1.5,
+        # Phase B edge-aware TV
+        tv_edge_sigma: float = 0.15,
         data_range: float = 1.0,
         eps: float = 1e-6,
     ):
@@ -48,8 +53,11 @@ class ImprovedFusionLoss(nn.Module):
         self.w_detail = w_detail
         self.w_ssim = w_ssim
         self.w_struct = w_struct
+        self.w_grad = w_grad
+        self.w_tv_edge = w_tv_edge
         self.w_mask_bin = w_mask_bin
         self.w_mask_tv = w_mask_tv
+        self.tv_edge_sigma = tv_edge_sigma
         self.data_range = data_range
         self.eps = eps
 
@@ -159,6 +167,23 @@ class ImprovedFusionLoss(nn.Module):
         dw = torch.abs(m[:, :, :, 1:] - m[:, :, :, :-1]).mean()
         return dh + dw
 
+    def _tv_edge_loss(self, m: torch.Tensor, edge_diff: torch.Tensor) -> torch.Tensor:
+        """
+        Edge-aware TV: ω(p) * (|∇h M| + |∇w M|).
+
+        ω(p) = exp(-edge_diff(p) / σ) reduces TV penalty at focus boundaries
+        where |∇img1 - ∇img2| is large, allowing sharp mask transitions.
+
+        m: (B,1,H,W)  mask
+        edge_diff: (B,1,H,W)  |∇img1 - ∇img2| gradient difference, in [0,1]
+        """
+        # edge weight: low at boundaries, high in smooth regions
+        omega = torch.exp(-edge_diff / self.tv_edge_sigma)  # (B,1,H,W)
+
+        dh = omega[:, :, 1:, :] * torch.abs(m[:, :, 1:, :] - m[:, :, :-1, :])
+        dw = omega[:, :, :, 1:] * torch.abs(m[:, :, :, 1:] - m[:, :, :, :-1])
+        return dh.mean() + dw.mean()
+
     def _grad_mag(self, x: torch.Tensor) -> torch.Tensor:
         """
         Per-pixel Sobel gradient magnitude, averaged over RGB channels.
@@ -207,9 +232,6 @@ class ImprovedFusionLoss(nn.Module):
         loss_mask_tv = self._tv_loss(mask)
 
         # ---------- 5) Phase A: image-derived focus-weighted gradient fidelity ----------
-        # w is the LoG-ratio focus measure (line 200), independent of the model mask.
-        # target_struct uses w (not M) so the structural reference is mask-independent,
-        # breaking the tautology that caused L_struct to be identically zero.
         if self.w_struct > 0.0:
             target_struct = w.detach() * img1 + (1.0 - w.detach()) * img2
             grad_f = self._grad_mag(fused)          # (B,1,H,W)
@@ -218,12 +240,47 @@ class ImprovedFusionLoss(nn.Module):
         else:
             loss_struct = torch.tensor(0.0, device=fused.device)
 
+        # ---------- 6) Phase C: multi-scale Sobel gradient fidelity ----------
+        # Complements L_detail (2nd-order LoG) with 1st-order gradient at two scales.
+        # Lytro textures manifest at different resolutions; single-scale LoG may miss
+        # fine textures or over-emphasise coarse edges.
+        if self.w_grad > 0.0:
+            loss_grad = 0.0
+            for scale in (1.0, 0.5):
+                if scale < 1.0:
+                    h = int(img1.shape[-2] * scale)
+                    w = int(img1.shape[-1] * scale)
+                    f_s = F.interpolate(fused, size=(h, w), mode="bilinear", align_corners=False)
+                    i1_s = F.interpolate(img1, size=(h, w), mode="bilinear", align_corners=False)
+                    i2_s = F.interpolate(img2, size=(h, w), mode="bilinear", align_corners=False)
+                else:
+                    f_s, i1_s, i2_s = fused, img1, img2
+                gf = self._grad_mag(f_s)
+                g1 = self._grad_mag(i1_s)
+                g2 = self._grad_mag(i2_s)
+                loss_grad = loss_grad + F.l1_loss(gf, torch.max(g1, g2))
+            loss_grad = loss_grad / 2.0
+        else:
+            loss_grad = torch.tensor(0.0, device=fused.device)
+
+        # ---------- 7) Phase B: edge-aware TV ----------
+        # ω(p) = exp(-|∇img1 - ∇img2| / σ) reduces TV penalty at focus boundaries
+        if self.w_tv_edge > 0.0:
+            grad_1 = self._grad_mag(img1)  # (B,1,H,W)
+            grad_2 = self._grad_mag(img2)  # (B,1,H,W)
+            edge_diff = torch.abs(grad_1 - grad_2)
+            loss_tv_edge = self._tv_edge_loss(mask, edge_diff)
+        else:
+            loss_tv_edge = torch.tensor(0.0, device=fused.device)
+
         total_loss = (
             self.w_detail * loss_detail
             + self.w_ssim * loss_ssim
             + self.w_struct * loss_struct
+            + self.w_grad * loss_grad
+            + self.w_tv_edge * loss_tv_edge
             + self.w_mask_bin * loss_mask_bin
             + self.w_mask_tv * loss_mask_tv
         )
 
-        return total_loss, loss_detail, loss_ssim, loss_struct, loss_mask_bin, loss_mask_tv
+        return total_loss, loss_detail, loss_ssim, loss_struct, loss_grad, loss_tv_edge, loss_mask_bin, loss_mask_tv

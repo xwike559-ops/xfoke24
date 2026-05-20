@@ -36,8 +36,8 @@ def parse_args():
     # 优化器参数。当前使用 AdamW，调参时最常改 lr 和 weight-decay。
     parser.add_argument("--lr", type=float, default=1e-4)
     parser.add_argument("--weight-decay", type=float, default=1e-4)
-    # device 留空时自动优先用 cuda；也可以手动传 --device cpu 或 --device cuda:0。
-    parser.add_argument("--device", type=str, default=None)
+    # device 默认使用 cuda；也可以手动传 --device cpu 或 --device cuda:0。
+    parser.add_argument("--device", type=str, default="cuda")
 
     # 语义/结构先验 M 参数。
     # 默认启用当前完整 baseline；做无先验对照实验时使用 --no-semantic-prior。
@@ -175,10 +175,17 @@ def parse_args():
     parser.add_argument("--w-ssim", type=float, default=0.5)
     parser.add_argument("--w-struct", type=float, default=0.0,
                         help="Phase A: mask-aligned gradient structural fidelity weight.")
+    parser.add_argument("--w-ms-grad", type=float, default=0.0,
+                        help="Phase C: multi-scale Sobel gradient fidelity weight.")
     parser.add_argument("--w-mask-bin", type=float, default=0.05)
+    parser.add_argument("--w-tv-edge", type=float, default=0.0,
+                        help="Phase B: edge-aware mask TV weight.")
+    parser.add_argument("--tv-edge-sigma", type=float, default=0.15,
+                        help="Phase B: edge sensitivity for tv_edge (lower = sharper boundaries).")
     parser.add_argument("--w-mask-tv", type=float, default=0.02)
     # StableFusionLoss 参数：梯度、强度、mask 正则。
-    parser.add_argument("--w-grad", type=float, default=10.0)
+    parser.add_argument("--w-grad", type=float, default=10.0,
+                        help="StableFusionLoss gradient weight.")
     parser.add_argument("--w-intensity", type=float, default=1.0)
     parser.add_argument("--w-mask", type=float, default=0.1)
 
@@ -209,8 +216,11 @@ def build_criterion(args, device):
         w_detail=args.w_detail,
         w_ssim=args.w_ssim,
         w_struct=args.w_struct,
+        w_grad=args.w_ms_grad,
+        w_tv_edge=args.w_tv_edge,
         w_mask_bin=args.w_mask_bin,
         w_mask_tv=args.w_mask_tv,
+        tv_edge_sigma=args.tv_edge_sigma,
         gaussian_ksize=5,
         gaussian_sigma=1.0,
         ssim_ksize=11,
@@ -239,6 +249,17 @@ def main():
     np.random.seed(args.seed)
     random.seed(args.seed)
 
+    # 强制 cuDNN 确定性：关闭 auto-tune，使用确定性卷积算法。
+    # 会略微增加显存/降低速度，但对实验复现至关重要。
+    torch.backends.cudnn.deterministic = True
+    torch.backends.cudnn.benchmark = False
+
+    # DataLoader worker 确定性种子
+    def seed_worker(worker_id):
+        worker_seed = args.seed + worker_id
+        np.random.seed(worker_seed)
+        random.seed(worker_seed)
+
     # 自动选择训练设备；命令行传 --device 时优先使用手动指定值。
     device = torch.device(args.device or ("cuda" if torch.cuda.is_available() else "cpu"))
     print(f"Using device: {device}")
@@ -262,11 +283,15 @@ def main():
 
     # DataLoader 负责把图片对组成 batch。
     # 测试集 batch 固定为 1，便于逐对保存结果图。
+    g = torch.Generator()
+    g.manual_seed(args.seed)
     train_loader = DataLoader(
         train_dataset,
         batch_size=args.batch_size,
         shuffle=True,
         num_workers=args.num_workers,
+        worker_init_fn=seed_worker,
+        generator=g,
     )
     val_loader = DataLoader(val_dataset, batch_size=args.batch_size, shuffle=False)
     test_loader = DataLoader(test_dataset, batch_size=1, shuffle=False)
@@ -386,8 +411,11 @@ def main():
                 "w_detail": args.w_detail,
                 "w_ssim": args.w_ssim,
                 "w_struct": args.w_struct,
+                "w_ms_grad": args.w_ms_grad,
                 "w_mask_bin": args.w_mask_bin,
+                "w_tv_edge": args.w_tv_edge,
                 "w_mask_tv": args.w_mask_tv,
+                "tv_edge_sigma": args.tv_edge_sigma,
             },
             "outputs": {
                 "checkpoint": str(checkpoint_path),
