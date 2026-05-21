@@ -1861,3 +1861,85 @@ Accepted configuration:
   w_mask_tv  = 0.02  (unchanged)
 
 Next: Phase B — Edge-Aware TV Loss.
+
+
+---
+
+Entry 021 — Single-Stage Training with Synchronized Data Augmentation
+
+Date: 2026-05-21
+
+Status: implemented, pending user experiments
+
+Background:
+
+  A two-stage training strategy (Stage 1: synthetic pretrain @ 256x256,
+  Stage 2: Lytro finetune @ 512x512 with synthetic mix) was tested and
+  found to degrade results compared to single-stage training.  The resolution
+  switch and learning-rate discontinuity likely caused the model to forget
+  features learned during pretraining.
+
+  The two-stage code (--training-stage, --train-synth-dir, --synth-ratio,
+  MixedDataset) has been fully rolled back from main.py.
+
+New Strategy — Single-Stage Mixed Training:
+
+  1. Physical dataset merge:
+     dataset/train_mixed/ = train_synth (~175 pairs) + train_real_lytro (~20 pairs)
+     Natural ratio ~9:1 (synthetic-dominated), consistent with user preference
+     for synth_ratio=2.0.
+
+  2. Synchronized data augmentation (NEW):
+     The original MultiFocusDataset had NO augmentation — only resize + normalise.
+     With only ~20 real Lytro pairs, the model saw the same 20 images every epoch.
+     Added _augment_pair() with the critical constraint that BOTH images in a pair
+     receive IDENTICAL random transforms to preserve focus-ground-truth.
+
+     Augmentations applied (training only, val/test unchanged):
+       - RandomHorizontalFlip  (p=0.5, same direction for both images)
+       - RandomVerticalFlip    (p=0.3, same direction for both images)
+       - RandomResizedCrop     (scale 0.8-1.0, SAME crop window for both images)
+       - ColorJitter           (brightness/contrast 0.9-1.1, SAME params for both)
+
+     Key implementation detail: torch.rand(1) is called ONCE per parameter,
+     and the result is applied to both images.  This guarantees identical
+     transforms without requiring batched transform wrappers.
+
+  3. Training/validation separation:
+     train_dataset = MultiFocusDataset(..., training=True)   -> augmentation ON
+     val_dataset   = MultiFocusDataset(..., training=False)  -> resize only
+     test_dataset  = MultiFocusDataset(..., training=False)  -> resize only
+
+Changed Files:
+
+- src/data/multifocus_dataset.py  (_augment_pair method, training flag)
+- src/main.py                      (training=True for train_dataset)
+- docs/optimization_logger.md      (this entry)
+
+No new CLI parameters — augmentation is automatic when training=True.
+
+Training Commands (single-stage with merged dataset + augmentation):
+
+# Baseline (no BGDA, +augmentation)
+python src/main.py --experiment-name single_baseline_aug --train-dir dataset/train_mixed --val-dir dataset/val_real_lytro --test-dir dataset/test_lytro_locked --img-size 512 --batch-size 4 --epochs 30 --lr 1e-4 --bottleneck-attn-mode true_cross --feature-attn-config stage1:eca_spatial,stage2:multiscale,stage3:spatial,stage4:eca --boundary-attn-mode none --w-ssim 0.5 --w-struct 0.3
+
+# BGDA + augmentation
+python src/main.py --experiment-name single_bgda_aug --train-dir dataset/train_mixed --val-dir dataset/val_real_lytro --test-dir dataset/test_lytro_locked --img-size 512 --batch-size 4 --epochs 30 --lr 1e-4 --bottleneck-attn-mode true_cross --feature-attn-config stage1:eca_spatial,stage2:multiscale,stage3:spatial,stage4:eca --boundary-attn-mode full --boundary-attn-stages all --w-ssim 0.5 --w-struct 0.3
+
+Manual Test Conclusion:
+
+```text
+Run directories:
+
+Augmentation vs no-augmentation (baseline comparison):
+
+BGDA+augmentation vs baseline+augmentation:
+
+Fused-image observation:
+
+Mask observation:
+
+Initial decision:
+
+Next step:
+```

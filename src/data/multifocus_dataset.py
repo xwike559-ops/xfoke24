@@ -1,14 +1,19 @@
 import os
+import random
+
 import cv2
 import torch
+import torch.nn.functional as F
 import numpy as np
 from torch.utils.data import Dataset
+from torchvision.transforms import functional as TF
 
 
 class MultiFocusDataset(Dataset):
-    def __init__(self, root_dir, img_size=512):  # 修改默认尺寸为512以适配Swin
+    def __init__(self, root_dir, img_size=512, training=False):
         self.root_dir = root_dir
         self.img_size = img_size
+        self.training = training
         self.image_pairs = []
 
         print(f"Loading dataset from: {root_dir}")
@@ -42,6 +47,48 @@ class MultiFocusDataset(Dataset):
     def __len__(self):
         return len(self.image_pairs)
 
+    def _augment_pair(self, img_a, img_b):
+        """
+        Synchronized augmentation — identical random parameters for both images.
+
+        Critical constraint for multi-focus fusion: the "which region is focused"
+        ground truth must be preserved.  Applying different spatial transforms to
+        the two images would break this correspondence.
+
+        img_a, img_b: (C, H, W) tensors in [0, 1]
+        """
+        # --- horizontal flip (p=0.5) ---
+        if torch.rand(1).item() < 0.5:
+            img_a = TF.hflip(img_a)
+            img_b = TF.hflip(img_b)
+
+        # --- vertical flip (p=0.3) ---
+        if torch.rand(1).item() < 0.3:
+            img_a = TF.vflip(img_a)
+            img_b = TF.vflip(img_b)
+
+        # --- random resized crop (same crop window for both) ---
+        crop_scale = 0.8 + torch.rand(1).item() * 0.2       # [0.8, 1.0]
+        crop_h = max(int(self.img_size * crop_scale), 1)
+        crop_w = max(int(self.img_size * crop_scale), 1)
+        top = torch.randint(0, self.img_size - crop_h + 1, (1,)).item()
+        left = torch.randint(0, self.img_size - crop_w + 1, (1,)).item()
+
+        img_a = TF.crop(img_a, top, left, crop_h, crop_w)
+        img_b = TF.crop(img_b, top, left, crop_h, crop_w)
+        img_a = TF.resize(img_a, (self.img_size, self.img_size), antialias=True)
+        img_b = TF.resize(img_b, (self.img_size, self.img_size), antialias=True)
+
+        # --- colour jitter (same brightness / contrast for both) ---
+        brightness = 0.9 + torch.rand(1).item() * 0.2       # [0.9, 1.1]
+        contrast = 0.9 + torch.rand(1).item() * 0.2         # [0.9, 1.1]
+        img_a = TF.adjust_brightness(img_a, brightness)
+        img_a = TF.adjust_contrast(img_a, contrast)
+        img_b = TF.adjust_brightness(img_b, brightness)
+        img_b = TF.adjust_contrast(img_b, contrast)
+
+        return img_a, img_b
+
     def __getitem__(self, idx):
         img_a_path, img_b_path = self.image_pairs[idx]
         try:
@@ -61,6 +108,11 @@ class MultiFocusDataset(Dataset):
 
             img_a = torch.from_numpy(img_a).permute(2, 0, 1)
             img_b = torch.from_numpy(img_b).permute(2, 0, 1)
+
+            # 训练时应用同步数据增强
+            if self.training:
+                img_a, img_b = self._augment_pair(img_a, img_b)
+
             return img_a, img_b
         except Exception as e:
             return self.__getitem__((idx + 1) % len(self.image_pairs))

@@ -62,7 +62,7 @@ def resize_images_in_folders(root_path, target_size=(520, 520)):
 
 def main():
     # 设置你的根目录路径
-    root_directory = r"C:\Users\14875\Desktop\imgs\1"
+    root_directory = r"/tmp/pycharm_project_728/dataset/train"
 
     # 目标图片大小
     target_size = (520, 520)
