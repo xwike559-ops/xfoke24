@@ -70,74 +70,6 @@ def iou(maskA: np.ndarray, maskB: np.ndarray) -> float:
 
 
 # ------------------------
-# Multi-type blur kernels (P0 optimization)
-# ------------------------
-def create_disk_kernel(radius: int, sigma: float = 1.0) -> np.ndarray:
-    """
-    Create disk/defocus blur kernel (simulates circular aperture).
-    Real camera out-of-focus uses circular aperture, so this is more realistic than Gaussian.
-    """
-    size = 2 * radius + 1
-    kernel = np.zeros((size, size), dtype=np.float32)
-    
-    # Create circular aperture
-    for i in range(size):
-        for j in range(size):
-            di = i - radius
-            dj = j - radius
-            dist = np.sqrt(di**2 + dj**2)
-            if dist <= radius:
-                # Smooth falloff at edges (Gaussian taper)
-                kernel[i, j] = np.exp(-dist**2 / (2 * sigma**2))
-    
-    # Normalize
-    kernel /= kernel.sum() + 1e-8
-    return kernel
-
-
-def create_motion_kernel(size: int, angle: float, intensity: float = 1.0) -> np.ndarray:
-    """
-    Create motion blur kernel (simulates camera shake or subject motion).
-    angle: direction in degrees [0, 180)
-    intensity: blur amount
-    """
-    size = int(ensure_odd(size))
-    kernel = np.zeros((size, size), dtype=np.float32)
-    center = size // 2
-    
-    # Convert angle to radians
-    angle_rad = np.radians(angle)
-    dx = np.cos(angle_rad)
-    dy = np.sin(angle_rad)
-    
-    # Draw line in kernel
-    for i in range(size):
-        t = (i - center) * intensity / center
-        x = int(np.clip(center + t * dx, 0, size - 1))
-        y = int(np.clip(center + t * dy, 0, size - 1))
-        kernel[y, x] = 1.0
-    
-    # Normalize
-    kernel /= kernel.sum() + 1e-8
-    return kernel
-
-
-def create_multiscale_blur_kernel(base_size: int, num_scales: int = 3) -> List[np.ndarray]:
-    """
-    Create a pyramid of Gaussian kernels (simulates depth-dependent blur).
-    This mimics how real DOF gradually transitions from sharp to blurred.
-    """
-    kernels = []
-    for scale in range(num_scales):
-        size = ensure_odd(base_size + scale * 4)
-        sigma = 1.0 + scale * 0.5
-        kernel = cv2.getGaussianKernel(size, sigma)
-        kernel = kernel @ kernel.T  # Make 2D Gaussian
-        kernels.append(kernel)
-    return kernels
-
-
-# ------------------------
 # Natural single-blob mask
 # ------------------------
 def make_random_blob_mask(
@@ -288,75 +220,18 @@ def make_blob_inside_allowed(
 
 
 # ------------------------
-# Blur application (soft edges + multi-type blur)
+# Blur application (soft edges)
 # ------------------------
-def apply_blur_on_mask(
-    img_bgr: np.ndarray,
-    mask01: np.ndarray,
-    ksize: int,
-    sigma: float,
-    blur_type: str = "gaussian",
-    rng: np.random.Generator = None,
-) -> np.ndarray:
-    """
-    Apply different types of blur on masked region with soft edge blending.
-    
-    Args:
-        img_bgr: Input image in BGR
-        mask01: Binary mask (1 for blur region, 0 for keep clear)
-        ksize: Kernel size
-        sigma: Gaussian sigma
-        blur_type: "gaussian", "disk", "motion", or "multiscale"
-        rng: Random generator for motion blur angle
-    
-    Returns:
-        Blurred image with soft transition
-    """
+def apply_blur_on_mask(img_bgr: np.ndarray, mask01: np.ndarray, ksize: int, sigma: float) -> np.ndarray:
     ksize = ensure_odd(ksize)
-    
-    # Generate blurred version based on type
-    if blur_type == "gaussian":
-        blurred = cv2.GaussianBlur(img_bgr, (ksize, ksize), sigmaX=sigma, sigmaY=sigma)
-    
-    elif blur_type == "disk":
-        # Disk/defocus blur - more realistic than Gaussian
-        radius = ksize // 2
-        kernel = create_disk_kernel(radius, sigma)
-        blurred = cv2.filter2D(img_bgr, -1, kernel)
-    
-    elif blur_type == "motion":
-        # Motion blur with random angle
-        if rng is None:
-            rng = np.random.default_rng(42)
-        angle = rng.uniform(0, 180)
-        kernel = create_motion_kernel(ksize, angle, intensity=1.2)
-        blurred = cv2.filter2D(img_bgr, -1, kernel)
-    
-    elif blur_type == "multiscale":
-        # Progressive multi-scale blur for more natural DOF transition
-        # Start with original, apply increasing blur scales
-        blurred = img_bgr.astype(np.float32)
-        scales = [0.3, 0.5, 0.2]  # Weight for each scale
-        
-        for scale_idx, weight in enumerate(scales):
-            size = ensure_odd(ksize + scale_idx * 6)
-            s = sigma * (1.0 + scale_idx * 0.5)
-            scale_blur = cv2.GaussianBlur(img_bgr, (size, size), sigmaX=s, sigmaY=s)
-            blurred = blurred + weight * scale_blur.astype(np.float32)
-        
-        blurred = np.clip(blurred, 0, 255).astype(np.uint8)
-    
-    else:
-        # Fallback to Gaussian
-        blurred = cv2.GaussianBlur(img_bgr, (ksize, ksize), sigmaX=sigma, sigmaY=sigma)
-    
-    # Soft alpha blending with feathered edges
+    blurred = cv2.GaussianBlur(img_bgr, (ksize, ksize), sigmaX=sigma, sigmaY=sigma)
+
+    # soft alpha
     alpha = mask01.astype(np.float32)
     soft_ksize = ensure_odd(int(max(5, min(41, sigma * 2 + 1))))
     alpha = cv2.GaussianBlur(alpha, (soft_ksize, soft_ksize), sigmaX=sigma, sigmaY=sigma)
     alpha = np.clip(alpha, 0.0, 1.0)[..., None]
-    
-    # Blend: clear region (1-alpha) + blur region (alpha)
+
     out = img_bgr.astype(np.float32) * (1.0 - alpha) + blurred.astype(np.float32) * alpha
     return np.clip(out, 0, 255).astype(np.uint8)
 
@@ -496,13 +371,8 @@ def main():
             rng=rng,
         )
 
-        # P0: Use multi-type blur for A and B (diverse blur types for robust training)
-        blur_types = ["gaussian", "disk", "motion", "multiscale"]
-        blur_type_a = rng.choice(blur_types, p=[0.4, 0.3, 0.15, 0.15])
-        blur_type_b = rng.choice(blur_types, p=[0.4, 0.3, 0.15, 0.15])
-        
-        imgA = apply_blur_on_mask(img_bgr, maskA, args.blur_ksize, args.sigma, blur_type=blur_type_a, rng=rng)
-        imgB = apply_blur_on_mask(img_bgr, maskB, args.blur_ksize, args.sigma, blur_type=blur_type_b, rng=rng)
+        imgA = apply_blur_on_mask(img_bgr, maskA, args.blur_ksize, args.sigma)
+        imgB = apply_blur_on_mask(img_bgr, maskB, args.blur_ksize, args.sigma)
 
         pair_dir = os.path.join(args.output_dir, f"pair{idx}")
         os.makedirs(pair_dir, exist_ok=True)
