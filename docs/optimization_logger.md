@@ -1943,3 +1943,63 @@ Initial decision:
 
 Next step:
 ```
+
+---
+
+Entry 022 — FocusCompetitionCrossFuse 深度分析与优化方向
+
+Date: 2026-05-26
+
+Status: 分析文档已创建, 等待讨论和用户决策
+
+Design Alignment:
+
+- 本条目聚焦于 plan_big.md 第三优化方向 (Bottleneck Cross-Attention) 的深度优化。
+- 当前 FocusCompetitionCrossFuse v2 (Entry 015-b) 是已验证的 baseline。
+- 本次分析不改变代码, 只输出优化方向供讨论。
+
+已完成工作:
+
+1. 完整阅读并总结了 FocusCompetitionCrossFuse v2 的四步流水线:
+   Step 1: 独立 Source Quality (energy/learned/hybrid)
+   Step 2: Input-Side V-Gating (V' = t * Q)
+   Step 3: Quality-Gated Cross-Attention (MHA 在 gated V 上)
+   Step 4: Residual Fusion (z = mean + α*sum(r))
+
+2. 识别了五个潜在问题:
+   - 问题一: Quality Scorer 过于简单 (单 token MLP, 无空间上下文, 无跨分支对比)
+   - 问题二: V-Gating 的硬抑制 (Q→0 完全消除 token, 梯度消失风险)
+   - 问题三: 单层交叉注意力的局限性 (无迭代精炼)
+   - 问题四: 仅 bottleneck 有 cross-attention, 浅层仍是 concat-self-attention
+   - 问题五: Quality Map 完全无监督, 可解释性不足
+
+3. 调研了前沿论文并关联到当前模型:
+   - PCAG (Zhang et al., 2024) — 双门控: pre-gating + contextual gate
+   - DCAFusion (Fang et al., 2025) — 图像域质量权重 + 交叉注意力
+   - MCGFusion (Yan et al., 2025) — 交叉门控融合
+   - ATFusion (arXiv 2024) — 差异信息显式注入
+   - DGFNet (2025) — 动态输入自适应融合权重
+
+4. 提出了五个优化方向, 每个方向下有具体子方案 (详见分析文档):
+   A. 上下文感知 Quality Scorer
+   B. 软门控与温度调节
+   C. 迭代/级联交叉注意力
+   D. 多阶段质量引导
+   E. Quality 监督与正则化
+
+5. 制定了推荐实施路线:
+   阶段一 (P0): A2 (跨分支对比) + B2 (残差门控) + E1 (弱监督)
+   阶段二 (P1): C1 (迭代精炼) + A3 (卷积head) + B1 (可学习温度)
+   阶段三 (P2): D1 + D2 + C3 (根据前两阶段结果决定)
+
+详细分析文档:
+  docs/focus_competition_optimization_analysis.md
+
+人工测试结论:
+
+```text
+(待用户分析讨论后填写)
+```
+
+下一步:
+等待用户审查分析文档, 讨论优化方向的可行性, 决定第一阶段实施的具体方案。

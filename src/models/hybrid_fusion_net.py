@@ -1,7 +1,10 @@
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-from timm.models.layers import trunc_normal_
+try:
+    from timm.layers import trunc_normal_
+except ImportError:
+    from timm.models.layers import trunc_normal_
 
 from .swin2d_parts import (
     PatchEmbed2D,
@@ -32,7 +35,8 @@ class SemanticPriorM(nn.Module):
       adaptive:     M = Normalize(D * (1 + lam * S_edge) + mu * D * S_conf) ^ gamma
     """
     def __init__(self, diff_mode="lap", semantic_mode="edge", lam=2.0, gamma=1.5,
-                 semantic_alpha=0.7, semantic_mu=0.5, use_deeplab=True, deeplab_ckpt_path=None):
+                 semantic_alpha=0.7, semantic_mu=0.5, use_deeplab=True,
+                 deeplab_ckpt_path=None, deeplab_pretrained=True):
         super().__init__()
         self.diff_mode = diff_mode
         self.semantic_mode = semantic_mode
@@ -42,6 +46,7 @@ class SemanticPriorM(nn.Module):
         self.semantic_mu = float(semantic_mu)
         self.use_deeplab = bool(use_deeplab)
         self.deeplab_ckpt_path = deeplab_ckpt_path
+        self.deeplab_pretrained = bool(deeplab_pretrained)
 
         if self.use_deeplab:
             try:
@@ -52,7 +57,7 @@ class SemanticPriorM(nn.Module):
             # Load model with custom weights if provided, otherwise use official pretrained
             if self.deeplab_ckpt_path is not None:
                 # Load custom fine-tuned weights
-                self.seg = deeplabv3_resnet50(weights=None)
+                self.seg = deeplabv3_resnet50(weights=None, weights_backbone=None, aux_loss=True)
                 checkpoint = torch.load(self.deeplab_ckpt_path, map_location='cpu')
                 if 'model_state_dict' in checkpoint:
                     # If it's a checkpoint saved by our training script
@@ -61,11 +66,13 @@ class SemanticPriorM(nn.Module):
                     # If it's just the state_dict
                     self.seg.load_state_dict(checkpoint)
                 print(f"Loaded custom DeepLabv3 weights from: {self.deeplab_ckpt_path}")
-            else:
+            elif self.deeplab_pretrained:
                 # Use official pretrained weights
                 weights = DeepLabV3_ResNet50_Weights.DEFAULT
                 self.seg = deeplabv3_resnet50(weights=weights)
                 print("Using official DeepLabv3 pretrained weights")
+            else:
+                self.seg = deeplabv3_resnet50(weights=None, weights_backbone=None, aux_loss=True)
 
             self.seg = self.seg.eval()
             for p in self.seg.parameters():
@@ -697,7 +704,8 @@ class HybridFusionNet(nn.Module):
                  focus_competition_mode="learned",
                  focus_competition_alpha=1.0,
                  focus_competition_residual="pure",
-                 use_deeplab=True, deeplab_ckpt_path=None):
+                 use_deeplab=True, deeplab_ckpt_path=None,
+                 deeplab_pretrained=True):
         super().__init__()
         if bottleneck_attn_mode not in ("pseudo", "true_cross", "focus_competition"):
             raise ValueError(
@@ -758,7 +766,8 @@ class HybridFusionNet(nn.Module):
                 semantic_alpha=prior_semantic_alpha,
                 semantic_mu=prior_semantic_mu,
                 use_deeplab=use_deeplab,
-                deeplab_ckpt_path=deeplab_ckpt_path
+                deeplab_ckpt_path=deeplab_ckpt_path,
+                deeplab_pretrained=deeplab_pretrained
             )
         else:
             self.semantic_prior = None

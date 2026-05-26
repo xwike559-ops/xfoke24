@@ -40,7 +40,7 @@ def _mask_stats(mask_np, prior_np=None):
     return stats
 
 
-def test_model(model, test_loader, device, output_dir=None, max_save=5):
+def test_model(model, test_loader, device, output_dir=None, max_save=10):
     model.eval()
     results = []
     samples_dir = Path(output_dir) if output_dir is not None else None
