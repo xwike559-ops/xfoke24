@@ -63,7 +63,7 @@ def _to_3ch_pil(img: Image.Image) -> Image.Image:
         img = img.convert("RGB")
     return img
 
-
+#将张量转换成图片
 def _save_tensor_image(t: torch.Tensor, path: str):
     if t.dim() == 4:
         t = t[0]
@@ -269,7 +269,8 @@ class SwinFusionPredictor:
             print(f"[Warn] Unexpected keys: {unexpected}")
         print(f"[Info] Loaded weights from: {weight_path}")
 
-    @torch.no_grad()
+
+    @torch.no_grad()    #表示不计算梯度，节省显存和计算量。 
     def predict_tensor(
         self,
         img1: torch.Tensor,
@@ -441,8 +442,8 @@ def parse_args():
                         help="Optional run_meta.json. If omitted, predictor tries to infer it from weights path.")
     parser.add_argument("--no-auto-meta", action="store_true",
                         help="Disable automatic run_meta.json lookup.")
-    parser.add_argument("--img1", type=str, default="dataset/test/pair11/A.jpg")
-    parser.add_argument("--img2", type=str, default="dataset/test/pair11/B.jpg")
+    parser.add_argument("--img1", type=str, default="input/A.jpg")
+    parser.add_argument("--img2", type=str, default="input/B.jpg")
     parser.add_argument("--input-dir", type=str, default=None,
                         help="Recursive directory mode. Finds A/B image pairs in all subfolders.")
     parser.add_argument("--batch-output-dir", type=str, default="out/batch",
@@ -451,8 +452,8 @@ def parse_args():
                         help="Fused filename used in recursive directory mode.")
     parser.add_argument("--mask-name", type=str, default="mask.png",
                         help="Mask filename used in recursive directory mode.")
-    parser.add_argument("--out-fused", "--out_fused", dest="out_fused", type=str, default="out/fused.png")
-    parser.add_argument("--out-mask", "--out_mask", dest="out_mask", type=str, default="out/mask.png")
+    parser.add_argument("--out-fused", "--out_fused", dest="out_fused", type=str, default="out/fused2.png")
+    parser.add_argument("--out-mask", "--out_mask", dest="out_mask", type=str, default="out/mask2.png")
     parser.add_argument("--device", type=str, default=None)
     parser.add_argument("--img-size", type=int, default=None)
     amp_group = parser.add_mutually_exclusive_group()

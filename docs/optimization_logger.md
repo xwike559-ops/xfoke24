@@ -2003,3 +2003,204 @@ Design Alignment:
 
 下一步:
 等待用户审查分析文档, 讨论优化方向的可行性, 决定第一阶段实施的具体方案。
+
+---
+
+Entry 022-a — A2: Cross-Branch Contrastive Quality Scorer
+
+Date: 2026-05-26
+
+Status: 已实现, 等待用户实验
+
+Design Alignment:
+
+- 本条目是 FocusCompetitionCrossFuse P0 优化的第一步 (A2 方案)。
+- 仅修改 quality scorer 的输入, 不改变门控逻辑、交叉注意力结构或融合公式。
+- Energy 模式不受影响 (仍使用单分支 L2 norm)。
+- CLI 接口不变 — 现有命令可直接使用。
+
+Problem:
+
+v2 的 quality scorer 对每个 token 独立评分:
+  Q = sigmoid(MLP(t))
+  MLP: Linear(dim→dim/4)→LN→ReLU→Linear(dim/4→dim/8)→LN→ReLU→Linear(dim/8→1)
+
+这存在一个根本性问题: 要判断 "token p 在 img1 中是否比在 img2 中更可靠 (聚焦)", scorer 需要看到两个分支的特征差异。单分支输入 `t` 可以让 scorer 学到 "这个特征是否看起来像聚焦的", 但无法学到 "在当前位置, img1 是否比 img2 更聚焦"。
+
+Fix — A2 Cross-Branch Contrastive Input:
+
+将 scorer 输入从 `t` (dim) 扩展为 `[t, t - t_other]` (2*dim):
+
+  Q1 = sigmoid(MLP([t1, t1 - t2]))     # img1 quality, with img2 as contrast
+  Q2 = sigmoid(MLP([t2, t2 - t1]))     # img2 quality, with img1 as contrast
+  MLP: Linear(2*dim→dim/4)→LN→ReLU→Linear(dim/4→dim/8)→LN→ReLU→Linear(dim/8→1)
+
+Changed Files:
+
+- src/models/hybrid_fusion_net.py  (FocusCompetitionCrossFuse class)
+  - quality_scorer Linear: dim*1 → dim*2  (line 591)
+  - _source_quality: 添加 t_other 参数, 拼接 [t, t-t_other] (line 621-652)
+  - forward: Q1 = _source_quality(t1, t2), Q2 = _source_quality(t2, t1) (line 660-662)
+
+Parameter Change:
+
+  Old: ~10.4K  (192*48 + 48*24 + 24*1)
+  New: ~19.6K  (384*48 + 48*24 + 24*1)
+  Delta: +9.2K  (negligible)
+
+Design Rationale:
+
+1. Why [t, t-t_other] instead of [t1, t2] (v1's pairwise approach)?
+   [t, t-t_other] preserves the v2 design of "scoring t FOR t's branch" —
+   the scorer still answers "is t a quality source?" rather than v1's
+   "which of t1 and t2 wins?".  t-t_other provides contextual contrast
+   without reverting to zero-sum pairwising.
+
+2. Why shared weights?
+   Same as v2 — the scorer learns a universal "token quality with context"
+   function. Q1 and Q2 are the SAME function applied to swapped inputs,
+   which enforces symmetry by construction.
+
+3. Why not also add t * t_other (element-wise product)?
+   t-t_other is the most direct contrast signal.  Product could be added
+   later (A2+) if ablation shows subtraction alone is insufficient.
+
+Test Commands:
+
+# v2 baseline (单分支 scorer, 用于对比)
+python src/main.py --experiment-name fc_v2_learned --train-dir dataset/train --val-dir dataset/val --test-dir dataset/test --img-size 512 --batch-size 2 --epochs 10 --bottleneck-attn-mode focus_competition --focus-competition-mode learned --focus-competition-alpha 1.0 --focus-competition-residual pure --feature-attn-config stage1:eca_spatial,stage2:multiscale,stage3:spatial,stage4:eca --boundary-attn-mode none --w-ssim 0.5 --w-struct 0.3
+
+# A2 cross-branch contrastive (learned)
+python src/main.py --experiment-name fc_a2_learned --train-dir dataset/train --val-dir dataset/val --test-dir dataset/test --img-size 512 --batch-size 2 --epochs 10 --bottleneck-attn-mode focus_competition --focus-competition-mode learned --focus-competition-alpha 1.0 --focus-competition-residual pure --feature-attn-config stage1:eca_spatial,stage2:multiscale,stage3:spatial,stage4:eca --boundary-attn-mode none --w-ssim 0.5 --w-struct 0.3
+
+# A2 cross-branch contrastive (hybrid)
+python src/main.py --experiment-name fc_a2_hybrid --train-dir dataset/train --val-dir dataset/val --test-dir dataset/test --img-size 512 --batch-size 2 --epochs 10 --bottleneck-attn-mode focus_competition --focus-competition-mode hybrid --focus-competition-alpha 1.0 --focus-competition-residual pure --feature-attn-config stage1:eca_spatial,stage2:multiscale,stage3:spatial,stage4:eca --boundary-attn-mode none --w-ssim 0.5 --w-struct 0.3
+
+Expected Observations:
+
+- A2 learned vs v2 learned: Quality maps (Q1/Q2) should show stronger
+  spatial differentiation — clearer distinction between focused and
+  defocused regions, especially at focus boundaries.
+- The t-t_other term provides per-position branch comparison, so the
+  scorer should better identify "img1 is more focused HERE" vs "img2
+  is more focused HERE".
+- If successful: mask should be more decisive, less gray areas at
+  boundaries, fewer wrong-source selections.
+- If no change: the scorer may be relying mostly on |t| (energy-like),
+  and cross-branch contrast adds little — then try A2+ with t*t_other.
+
+Manual Test Conclusion:
+
+```text
+Run directories:
+fc_a2_learned
+
+Q1/Q2 visualisation (stronger differentiation?):
+边界处 quality 差异化增强, 同质区域 quality 退化。
+
+Fused-image comparison (A2 vs v2):
+聚焦边界处 mask 更明确 (边界伪影减少), 但聚焦区域内部更多误指向散焦源图像。
+
+Mask comparison (A2 vs v2):
+边界改善 + 内部退化 — 根因: 同质区域 t1≈t2, t-t_other≈0,
+scorer 失去判别信号, 退化为接近随机。
+
+Comparison with v2 learned baseline:
+边界优于 v2, 内部不如 v2。需要修复同质区域兜底逻辑。
+
+Initial decision:
+A2 纯跨分支输入存在结构缺陷 — scorer 对差异信号过度依赖。
+采用残差评分 (q_base + q_mod) 修复: 添加单分支 baseline 路径
+在同质区域兜底, 跨分支调制在边界处增强。
+
+Next step:
+```
+→ 实施 A2 修复: 残差评分 (Entry 022-b)
+
+---
+
+Entry 022-b — A2 Fix: Residual Scoring (q_base + q_mod)
+
+Date: 2026-05-26
+
+Status: 已实现, 等待重测
+
+Design Alignment:
+
+- 本条目修复 Entry 022-a 中发现的结构缺陷。
+- 不改变 V-gating、交叉注意力结构或融合公式。
+- CLI 接口不变。
+
+Root Cause:
+
+022-a 将 scorer 输入从 t (dim) 扩展为 [t, t - t_other] (2*dim),
+但所有信息都塞进一个 MLP。问题出在:
+
+1. 在聚焦同质区域内部, 散焦对平滑区域影响很小, stage4 特征 t1≈t2。
+2. 此时 t-t_other ≈ 0, scorer 的跨分支信号消失。
+3. 训练时 scorer 学会依赖差异信号做决策 — 该信号在边界处很强,
+   但在同质区域内部几乎为零, 导致 scorer 退化。
+4. 结果: 边界决策变好 (差异信号强), 内部误判 (差异信号缺失)。
+
+Fix — Residual Scoring:
+
+将评分分解为两条路径, 残差相加:
+
+  q_base = Linear(dim → 1)(t)              ← 单分支 baseline, 永远可靠
+  q_mod  = MLP(2*dim → 1)([t, t-t_other])  ← 跨分支调制, 边界增强
+  Q = sigmoid(q_base + q_mod)
+
+参数:
+  quality_base:    Linear(192 → 1)    = 193 参数
+  quality_scorer:  MLP(384→48→24→1)  ≈ 19.6K 参数
+  总计: +193 vs 022-a
+
+初始化策略:
+  quality_scorer 最后一层 (Linear→1) 用零初始化。
+  训练初 q_mod=0, 模型等价于 v2 单分支行为。
+  随着训练进行, q_mod 逐步学会在边界处增强决策。
+
+Changed Files:
+
+- src/models/hybrid_fusion_net.py (FocusCompetitionCrossFuse class)
+  - 新增 quality_base (Linear(dim, 1)) — line 592
+  - quality_scorer 保留但最后层零初始化 — lines 606-607
+  - _source_quality: q_base + q_mod 残差组合 — lines 653-664
+  - else 分支新增 quality_base = None — line 609
+
+Test Commands:
+
+# A2 修复 (learned, 残差评分)
+python src/main.py --experiment-name fc_a2b_learned --train-dir dataset/train --val-dir dataset/val --test-dir dataset/test --img-size 512 --batch-size 2 --epochs 10 --bottleneck-attn-mode focus_competition --focus-competition-mode learned --focus-competition-alpha 1.0 --focus-competition-residual pure --feature-attn-config stage1:eca_spatial,stage2:multiscale,stage3:spatial,stage4:eca --boundary-attn-mode none --w-ssim 0.5 --w-struct 0.3
+
+# A2 修复 (hybrid)
+python src/main.py --experiment-name fc_a2b_hybrid --train-dir dataset/train --val-dir dataset/val --test-dir dataset/test --img-size 512 --batch-size 2 --epochs 10 --bottleneck-attn-mode focus_competition --focus-competition-mode hybrid --focus-competition-alpha 1.0 --focus-competition-residual pure --feature-attn-config stage1:eca_spatial,stage2:multiscale,stage3:spatial,stage4:eca --boundary-attn-mode none --w-ssim 0.5 --w-struct 0.3
+
+Expected Observations:
+
+- 边界决策应与 022-a 持平或更好 (q_mod 在差异大时激活)。
+- 同质区域内部应恢复 v2 水平 (q_base 兜底)。
+- 整体 mask 应同时保持边界锐利和内部区域正确。
+
+Manual Test Conclusion:
+
+```text
+Run directories:
+
+Boundary quality (vs 022-a, vs v2):
+
+Internal region accuracy (vs 022-a, vs v2):
+
+Fused-image observation:
+
+Mask observation:
+
+Initial decision:
+
+Next step:
+```
+Initial decision:
+
+Next step:
+```
+等待用户审查分析文档, 讨论优化方向的可行性, 决定第一阶段实施的具体方案。

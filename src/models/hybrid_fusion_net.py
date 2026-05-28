@@ -582,13 +582,17 @@ class FocusCompetitionCrossFuse(nn.Module):
             nn.LayerNorm(dim),
         )
 
-        # Per-branch source-quality scorer.
-        # Applied independently to t1 and t2 with SHARED weights — the scorer
-        # learns a universal "token quality" function rather than pairwise
-        # competition.  Input: single-branch token (dim), output: scalar Q.
+        # Per-branch source-quality scorer (A2 — cross-branch contrastive input).
+        # Residual scoring: q_base (single-branch, always reliable) + q_mod
+        # (cross-branch contrast, strong at boundaries, weak in homogeneous regions).
+        # When t-t_other ≈ 0 (inside uniform focus areas), q_mod ≈ 0 and the
+        # scorer gracefully degrades to single-branch quality estimation.
         if focus_mode in ("learned", "hybrid"):
+            # single-branch baseline — always provides a reasonable quality signal
+            self.quality_base = nn.Linear(dim, 1)
+            # cross-branch contrast modulation — enhances decisions at boundaries
             self.quality_scorer = nn.Sequential(
-                nn.Linear(dim, dim // 4),
+                nn.Linear(dim * 2, dim // 4),
                 nn.LayerNorm(dim // 4),
                 nn.ReLU(inplace=True),
                 nn.Linear(dim // 4, dim // 8),
@@ -596,7 +600,13 @@ class FocusCompetitionCrossFuse(nn.Module):
                 nn.ReLU(inplace=True),
                 nn.Linear(dim // 8, 1),
             )
+            # Zero-init the last layer so q_mod starts at 0 — training begins
+            # with pure single-branch behaviour (v2-equivalent), then gradually
+            # learns cross-branch modulation.
+            nn.init.zeros_(self.quality_scorer[-1].weight)
+            nn.init.zeros_(self.quality_scorer[-1].bias)
         else:
+            self.quality_base = None
             self.quality_scorer = None
 
         # Post-fusion FFN
@@ -618,28 +628,40 @@ class FocusCompetitionCrossFuse(nn.Module):
         e_max = e.amax(dim=1, keepdim=True)
         return (e - e_min) / (e_max - e_min + 1e-6)
 
-    def _source_quality(self, t):
+    def _source_quality(self, t, t_other=None):
         """
         Compute per-token source quality Q in [0,1].
 
-        Q[p] estimates how reliable token p is as an information SOURCE.
-        High Q → structured, focused features worth attending to.
-        Low  Q → defocused / noisy, should contribute less to attention.
+        t:       (B, L, C)  tokens from the branch being scored
+        t_other: (B, L, C)  tokens from the OTHER branch (optional, for energy mode)
 
-        Applied independently to each branch with shared weights.
+        Residual scoring (A2 fix):
+          q_base = Linear(t)                   ← single-branch, always reliable
+          q_mod  = MLP([t, t - t_other])       ← cross-branch contrast, fires at boundaries
+          Q = sigmoid(q_base + q_mod)
+
+        When t - t_other ≈ 0 (homogeneous focus regions), q_mod ≈ 0 and the
+        scorer falls back to single-branch quality estimation (v2-equivalent).
+
+        Q[p] estimates how reliable token p is as an information SOURCE.
+        Applied with shared weights across both branches.
         Q1 and Q2 are NOT constrained to sum to 1.
         """
         if self.focus_mode == "energy":
             return self._feature_energy(t)
 
         elif self.focus_mode == "learned":
-            raw = self.quality_scorer(t)   # (B, L, 1)
-            return torch.sigmoid(raw)
+            q_base = self.quality_base(t)                     # (B, L, 1)
+            feats = torch.cat([t, t - t_other], dim=-1)       # (B, L, 2*C)
+            q_mod = self.quality_scorer(feats)                # (B, L, 1)
+            return torch.sigmoid(q_base + q_mod)
 
         elif self.focus_mode == "hybrid":
-            E = self._feature_energy(t)
-            raw = self.quality_scorer(t)
-            L = torch.sigmoid(raw)
+            E = self._feature_energy(t)                       # (B, L, 1)
+            q_base = self.quality_base(t)                     # (B, L, 1)
+            feats = torch.cat([t, t - t_other], dim=-1)       # (B, L, 2*C)
+            q_mod = self.quality_scorer(feats)                # (B, L, 1)
+            L = torch.sigmoid(q_base + q_mod)
             return 0.5 * E + 0.5 * L
 
     def forward(self, t1, t2):
@@ -648,9 +670,9 @@ class FocusCompetitionCrossFuse(nn.Module):
         t2: (B, L, C)  tokens from img2 branch
         returns z: (B, L, C)  quality-gated fused tokens
         """
-        # ---- Step 1: per-token source quality (independent, no zero-sum) ----
-        Q1 = self._source_quality(t1)  # (B, L, 1)
-        Q2 = self._source_quality(t2)  # (B, L, 1)
+        # ---- Step 1: per-token source quality (cross-branch contrastive) ----
+        Q1 = self._source_quality(t1, t2)  # (B, L, 1)  t2 as t_other
+        Q2 = self._source_quality(t2, t1)  # (B, L, 1)  t1 as t_other
         self.last_quality_1 = Q1.detach().squeeze(-1)
         self.last_quality_2 = Q2.detach().squeeze(-1)
 

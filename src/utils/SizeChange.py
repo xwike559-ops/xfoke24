@@ -14,9 +14,9 @@ def resize_images_in_folders(root_path, target_size=(520, 520)):
     root_path = Path(root_path)
 
     # 支持的图片格式
-    image_extensions = {'.jpg', '.jpeg', '.png', '.bmp', '.tiff', '.webp', '.gif'}
+    image_extensions = {'.jpg', '.jpeg', '.png', '.bmp', '.tif', '.webp', '.gif'}
 
-    # 统计信息
+    # 统计信息yes
     processed_count = 0
     failed_count = 0
 
@@ -62,7 +62,7 @@ def resize_images_in_folders(root_path, target_size=(520, 520)):
 
 def main():
     # 设置你的根目录路径
-    root_directory = r"/tmp/pycharm_project_728/dataset/test/pair11"
+    root_directory = r"E:\Multi-fusion_cnn-swinv2\input"
 
     # 目标图片大小
     target_size = (520, 520)
