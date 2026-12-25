@@ -58,7 +58,7 @@ class SemanticPriorM(nn.Module):
             if self.deeplab_ckpt_path is not None:
                 # Load custom fine-tuned weights
                 self.seg = deeplabv3_resnet50(weights=None, weights_backbone=None, aux_loss=True)
-                checkpoint = torch.load(self.deeplab_ckpt_path, map_location='cpu')
+                checkpoint = torch.load(self.deeplab_ckpt_path, map_location='cpu', weights_only=True)
                 if 'model_state_dict' in checkpoint:
                     # If it's a checkpoint saved by our training script
                     self.seg.load_state_dict(checkpoint['model_state_dict'])
@@ -519,41 +519,21 @@ class CrossAttentionFuse(nn.Module):
 
 
 class FocusCompetitionCrossFuse(nn.Module):
+    """Shared bidirectional attention with optional source or residual gates.
+
+    sigmoid_value reproduces the original independent quality gates. Softmax
+    compares the two shared logits at each spatial token (temperature 1).
+    Residual gates are applied after projection + LayerNorm, by source.
     """
-    Source-Quality-Gated Cross-Attention Fusion (v2 — redesigned).
+    GATES = ("sigmoid_value", "softmax_value", "sigmoid_residual",
+             "softmax_residual", "fixed_residual")
 
-    Instead of gating cross-attention OUTPUTS with a zero-sum competition
-    score (C1 + C2 = 1), this module gates the VALUE features at the INPUT
-    side of cross-attention using independent per-token source-quality scores.
-
-    Design rationale (v1 → v2):
-      - Cross-attention is global: every query attends to every source token.
-        Gating the per-position output with a local score created a spatial
-        misalignment between the gate signal and the gated information.
-      - Zero-sum competition (C1 + C2 = 1) forced a winner at every position,
-        which is physically wrong for boundary zones (both partly focused) or
-        textureless regions (neither informative).
-      - V-gating before attention prevents defocused tokens from contributing
-        to ANY query, solving the spatial alignment problem at its root.
-
-    Pipeline (v2):
-      1. Source Quality:  Q1 = quality(t1),  Q2 = quality(t2)   [independent]
-      2. V-Gating:        V2' = t2 * Q2,    V1' = t1 * Q1
-      3. Cross-Attention: a12 = MHA(q=t1, k=t2, v=V2')
-                          a21 = MHA(q=t2, k=t1, v=V1')
-      4. Residual+Fusion: r12 = ResProj(a12 - t1), r21 = ResProj(a21 - t2)
-                          z = (t1+t2)/2 + alpha * (r12 + r21)
-
-    Args:
-        dim: token dimension
-        num_heads: attention heads
-        focus_mode: "energy" | "learned" | "hybrid"
-        residual_mode: "pure" (r = a - t) | "direct" (r = a)
-        focus_alpha: cross-residual injection strength
-    """
     def __init__(self, dim, num_heads=4, focus_mode="learned",
-                 residual_mode="pure", focus_alpha=1.0):
+                 residual_mode="pure", focus_alpha=1.0, gate="sigmoid_value"):
         super().__init__()
+        if gate not in self.GATES or (gate != "sigmoid_value" and focus_mode != "learned"):
+            raise ValueError("Alternative competition gates require learned source logits")
+        self.gate = gate
         if focus_mode not in ("energy", "learned", "hybrid"):
             raise ValueError(
                 "focus_mode must be one of: 'energy', 'learned', 'hybrid'"
@@ -587,7 +567,7 @@ class FocusCompetitionCrossFuse(nn.Module):
         # (cross-branch contrast, strong at boundaries, weak in homogeneous regions).
         # When t-t_other ≈ 0 (inside uniform focus areas), q_mod ≈ 0 and the
         # scorer gracefully degrades to single-branch quality estimation.
-        if focus_mode in ("learned", "hybrid"):
+        if focus_mode in ("learned", "hybrid") and gate != "fixed_residual":
             # single-branch baseline — always provides a reasonable quality signal
             self.quality_base = nn.Linear(dim, 1)
             # cross-branch contrast modulation — enhances decisions at boundaries
@@ -628,65 +608,37 @@ class FocusCompetitionCrossFuse(nn.Module):
         e_max = e.amax(dim=1, keepdim=True)
         return (e - e_min) / (e_max - e_min + 1e-6)
 
+    def _score(self, t, other):
+        return self.quality_base(t) + self.quality_scorer(torch.cat([t, t - other], dim=-1))
+
     def _source_quality(self, t, t_other=None):
-        """
-        Compute per-token source quality Q in [0,1].
-
-        t:       (B, L, C)  tokens from the branch being scored
-        t_other: (B, L, C)  tokens from the OTHER branch (optional, for energy mode)
-
-        Residual scoring (A2 fix):
-          q_base = Linear(t)                   ← single-branch, always reliable
-          q_mod  = MLP([t, t - t_other])       ← cross-branch contrast, fires at boundaries
-          Q = sigmoid(q_base + q_mod)
-
-        When t - t_other ≈ 0 (homogeneous focus regions), q_mod ≈ 0 and the
-        scorer falls back to single-branch quality estimation (v2-equivalent).
-
-        Q[p] estimates how reliable token p is as an information SOURCE.
-        Applied with shared weights across both branches.
-        Q1 and Q2 are NOT constrained to sum to 1.
-        """
         if self.focus_mode == "energy":
             return self._feature_energy(t)
+        q = torch.sigmoid(self._score(t, t_other))
+        if self.focus_mode == "hybrid":
+            return 0.5 * self._feature_energy(t) + 0.5 * q
+        return q
 
-        elif self.focus_mode == "learned":
-            q_base = self.quality_base(t)                     # (B, L, 1)
-            feats = torch.cat([t, t - t_other], dim=-1)       # (B, L, 2*C)
-            q_mod = self.quality_scorer(feats)                # (B, L, 1)
-            return torch.sigmoid(q_base + q_mod)
-
-        elif self.focus_mode == "hybrid":
-            E = self._feature_energy(t)                       # (B, L, 1)
-            q_base = self.quality_base(t)                     # (B, L, 1)
-            feats = torch.cat([t, t - t_other], dim=-1)       # (B, L, 2*C)
-            q_mod = self.quality_scorer(feats)                # (B, L, 1)
-            L = torch.sigmoid(q_base + q_mod)
-            return 0.5 * E + 0.5 * L
+    def _gates(self, t1, t2):
+        if self.gate == "fixed_residual":
+            return torch.full_like(t1[..., :1], .5), torch.full_like(t2[..., :1], .5)
+        if self.gate.startswith("softmax"):
+            logits = torch.cat([self._score(t1, t2), self._score(t2, t1)], dim=-1)
+            return torch.softmax(logits.float(), dim=-1).split(1, dim=-1)
+        return self._source_quality(t1, t2), self._source_quality(t2, t1)
 
     def forward(self, t1, t2):
-        """
-        t1: (B, L, C)  tokens from img1 branch
-        t2: (B, L, C)  tokens from img2 branch
-        returns z: (B, L, C)  quality-gated fused tokens
-        """
-        # ---- Step 1: per-token source quality (cross-branch contrastive) ----
-        Q1 = self._source_quality(t1, t2)  # (B, L, 1)  t2 as t_other
-        Q2 = self._source_quality(t2, t1)  # (B, L, 1)  t1 as t_other
+        Q1, Q2 = self._gates(t1, t2)
         self.last_quality_1 = Q1.detach().squeeze(-1)
         self.last_quality_2 = Q2.detach().squeeze(-1)
 
-        # ---- Step 2: gate source values BEFORE cross-attention ----
-        # Defocused tokens get low Q → their V contribution is suppressed
-        # for ALL queries globally, avoiding the local-gate/global-attention mismatch.
-        V2 = t2 * Q2
-        V1 = t1 * Q1
-
-        # ---- Step 3: cross-attention with quality-gated values ----
+        pre = self.gate.endswith("_value")
+        V2 = t2 * Q2 if pre else t2
+        V1 = t1 * Q1 if pre else t1
         a12, _ = self.mha(query=t1, key=t2, value=V2, need_weights=False)
         a21, _ = self.mha(query=t2, key=t1, value=V1, need_weights=False)
 
-        # ---- Step 4: residuals + fusion (no output-side gating needed) ----
+        # Subtract the query before projection in the pure residual variant.
         if self.residual_mode == "pure":
             r12 = self.res_proj12(a12 - t1)
             r21 = self.res_proj21(a21 - t2)
@@ -694,6 +646,8 @@ class FocusCompetitionCrossFuse(nn.Module):
             r12 = self.res_proj12(a12)
             r21 = self.res_proj21(a21)
 
+        if not pre:
+            r12, r21 = Q2 * r12, Q1 * r21
         z = (t1 + t2) / 2.0 + self.focus_alpha * (r12 + r21)
         z = self.ln(z + self.fusion(z))
         return z
@@ -727,7 +681,7 @@ class HybridFusionNet(nn.Module):
                  focus_competition_alpha=1.0,
                  focus_competition_residual="pure",
                  use_deeplab=True, deeplab_ckpt_path=None,
-                 deeplab_pretrained=True):
+                 deeplab_pretrained=True, focus_gate="sigmoid_value"):
         super().__init__()
         if bottleneck_attn_mode not in ("pseudo", "true_cross", "focus_competition"):
             raise ValueError(
@@ -735,6 +689,7 @@ class HybridFusionNet(nn.Module):
             )
         self.bottleneck_attn_mode = bottleneck_attn_mode
         self.focus_competition_mode = focus_competition_mode
+        self.focus_gate = focus_gate
         self.focus_competition_alpha = float(focus_competition_alpha)
         self.focus_competition_residual = focus_competition_residual
         if feature_attn_mode not in self._valid_feature_attn_modes():
@@ -904,7 +859,40 @@ class HybridFusionNet(nn.Module):
             nn.Conv2d(C, 1, 1)
         )
 
-        self.apply(self._init_weights)
+        # Do not traverse the frozen pretrained/custom segmentation model.
+        for child in self.children():
+            if child is not self.semantic_prior:
+                child.apply(self._init_weights)
+        self._reset_quality_modulation()
+
+    def _reset_quality_modulation(self):
+        scorer = getattr(self.cross_fuse, "quality_scorer", None)
+        if scorer is not None:
+            nn.init.zeros_(scorer[-1].weight)
+            nn.init.zeros_(scorer[-1].bias)
+
+    def init_paired(self, seed):
+        """Name-stable initialization for ablations. Only call before training."""
+        import hashlib
+        with torch.random.fork_rng(devices=[]):
+            for name, layer in self.named_modules():
+                if name.startswith("semantic_prior"):
+                    continue
+                # These two FFNs have identical layers under different checkpoint names.
+                init_name = name.replace("cross_fuse.ffn.", "cross_fuse.fusion.")
+                key = hashlib.sha256(f"{seed}/{init_name}".encode()).digest()
+                torch.random.default_generator.manual_seed(int.from_bytes(key[:8], "little"))
+                if isinstance(layer, nn.MultiheadAttention):
+                    layer._reset_parameters()
+                elif isinstance(layer, nn.ConvTranspose2d):
+                    layer.reset_parameters()
+                else:
+                    self._init_weights(layer)
+                    if isinstance(layer, nn.Conv2d) and layer.bias is not None:
+                        nn.init.zeros_(layer.bias)
+                if hasattr(layer, "relative_position_bias_table"):
+                    trunc_normal_(layer.relative_position_bias_table, std=.02)
+        self._reset_quality_modulation()
 
     @staticmethod
     def _valid_feature_attn_modes():
@@ -1026,6 +1014,7 @@ class HybridFusionNet(nn.Module):
             return FocusCompetitionCrossFuse(
                 dim=192, num_heads=6,
                 focus_mode=self.focus_competition_mode,
+                gate=self.focus_gate,
                 residual_mode=self.focus_competition_residual,
                 focus_alpha=self.focus_competition_alpha,
             )
@@ -1182,19 +1171,19 @@ class HybridFusionNet(nn.Module):
         x = z
         x = self.up3(x)                             # 128
         x = self.dec3(torch.cat([x, s3_g], dim=1))
-        if B_full is not None:
+        if B_full is not None and "dec3" in self.boundary_attn_stages:
             B3 = F.interpolate(B_full, size=x.shape[-2:], mode="bilinear", align_corners=False)
             x = self.bga3(x, B3)
 
         x = self.up2(x)                             # 256
         x = self.dec2(torch.cat([x, s2_g], dim=1))
-        if B_full is not None:
+        if B_full is not None and "dec2" in self.boundary_attn_stages:
             B2 = F.interpolate(B_full, size=x.shape[-2:], mode="bilinear", align_corners=False)
             x = self.bga2(x, B2)
 
         x = self.up1(x)
         x = self.dec1(torch.cat([x, s1_g], dim=1))
-        if B_full is not None:
+        if B_full is not None and "dec1" in self.boundary_attn_stages:
             B1 = F.interpolate(B_full, size=x.shape[-2:], mode="bilinear", align_corners=False)
             x = self.bga1(x, B1)
 

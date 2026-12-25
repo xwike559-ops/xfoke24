@@ -92,8 +92,9 @@ class MultiFocusDataset(Dataset):
     def __getitem__(self, idx):
         img_a_path, img_b_path = self.image_pairs[idx]
         try:
-            img_a = cv2.imread(img_a_path)
-            img_b = cv2.imread(img_b_path)
+            # Windows OpenCV imread may reject Unicode absolute paths.
+            img_a = cv2.imdecode(np.fromfile(img_a_path, dtype=np.uint8), cv2.IMREAD_COLOR)
+            img_b = cv2.imdecode(np.fromfile(img_b_path, dtype=np.uint8), cv2.IMREAD_COLOR)
 
             # 强制转为RGB
             img_a = cv2.cvtColor(img_a, cv2.COLOR_BGR2RGB)
@@ -115,7 +116,7 @@ class MultiFocusDataset(Dataset):
 
             return img_a, img_b
         except Exception as e:
-            return self.__getitem__((idx + 1) % len(self.image_pairs))
+            raise RuntimeError(f"Unreadable pair: {img_a_path}, {img_b_path}") from e
 
 
 

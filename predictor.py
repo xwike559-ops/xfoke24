@@ -54,6 +54,7 @@ class PredictConfig:
     boundary_attn_beta: float = 0.5
     boundary_attn_stages: str = "dec1,dec2,dec3"
     focus_competition_mode: str = "learned"
+    focus_gate: str = "sigmoid_value"
     focus_competition_alpha: float = 1.0
     focus_competition_residual: str = "pure"
 
@@ -85,8 +86,8 @@ def _pick_ab_pair(folder: Path) -> Optional[Tuple[Path, Path]]:
         wanted = {n.lower() for n in names}
         return [p for p in images if p.stem.lower() in wanted]
 
-    a_candidates = exact(("a", "sourcea", "source_a", "img1", "image1", "input1"))
-    b_candidates = exact(("b", "sourceb", "source_b", "img2", "image2", "input2"))
+    a_candidates = exact(("a", "sourcea", "source_a", "img1", "image1", "input1","A"))
+    b_candidates = exact(("b", "sourceb", "source_b", "img2", "image2", "input2","B"))
 
     if not a_candidates:
         a_candidates = [p for p in images if p.stem.lower().endswith("_a") or p.stem.lower().endswith("-a")]
@@ -182,6 +183,7 @@ def _cfg_from_run_meta(meta: Dict[str, Any], base: Optional[PredictConfig] = Non
     cfg.boundary_attn_beta = float(model.get("boundary_attn_beta", cfg.boundary_attn_beta))
     cfg.boundary_attn_stages = model.get("boundary_attn_stages", cfg.boundary_attn_stages)
     cfg.focus_competition_mode = model.get("focus_competition_mode", cfg.focus_competition_mode)
+    cfg.focus_gate = model.get("focus_gate", cfg.focus_gate)
     cfg.focus_competition_alpha = float(model.get("focus_competition_alpha", cfg.focus_competition_alpha))
     cfg.focus_competition_residual = model.get("focus_competition_residual", cfg.focus_competition_residual)
     return cfg
@@ -243,6 +245,7 @@ class SwinFusionPredictor:
             boundary_attn_beta=self.cfg.boundary_attn_beta,
             boundary_attn_stages=self.cfg.boundary_attn_stages,
             focus_competition_mode=self.cfg.focus_competition_mode,
+            focus_gate=self.cfg.focus_gate,
             focus_competition_alpha=self.cfg.focus_competition_alpha,
             focus_competition_residual=self.cfg.focus_competition_residual,
             use_deeplab=self.cfg.use_deeplab,
@@ -444,9 +447,9 @@ def parse_args():
                         help="Disable automatic run_meta.json lookup.")
     parser.add_argument("--img1", type=str, default="input/A.jpg")
     parser.add_argument("--img2", type=str, default="input/B.jpg")
-    parser.add_argument("--input-dir", type=str, default=None,
+    parser.add_argument("--input-dir", type=str, default=r"E:\Multi-Fusion_EvaluateMetric\dataset\松茎-15\input",
                         help="Recursive directory mode. Finds A/B image pairs in all subfolders.")
-    parser.add_argument("--batch-output-dir", type=str, default="out/batch",
+    parser.add_argument("--batch-output-dir", type=str, default=r"E:\Multi-Fusion_EvaluateMetric\dataset\松茎-15\output\ours",
                         help="Output root for recursive directory mode.")
     parser.add_argument("--fused-name", type=str, default="fused.png",
                         help="Fused filename used in recursive directory mode.")
@@ -468,6 +471,8 @@ def parse_args():
     parser.add_argument("--feature-attn-config", type=str, default=None)
     parser.add_argument("--boundary-attn-mode", choices=("none", "spatial_only", "channel_only", "full"), default=None)
     parser.add_argument("--focus-competition-mode", choices=("energy", "learned", "hybrid"), default=None)
+    parser.add_argument("--focus-gate", choices=("sigmoid_value", "softmax_value", "sigmoid_residual",
+                                                 "softmax_residual", "fixed_residual"))
     return parser.parse_args()
 
 
@@ -490,6 +495,8 @@ def main():
         cfg.boundary_attn_mode = args.boundary_attn_mode
     if args.focus_competition_mode is not None:
         cfg.focus_competition_mode = args.focus_competition_mode
+    if args.focus_gate is not None:
+        cfg.focus_gate = args.focus_gate
 
     predictor = SwinFusionPredictor(
         args.weights,

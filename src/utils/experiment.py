@@ -16,6 +16,7 @@ def make_run_dir(output_root: str, experiment_name: str) -> Path:
     timestamp = datetime.now().strftime("%Y%m%d-%H%M%S")
     run_name = f"{timestamp}-{slugify(experiment_name)}"
     run_dir = Path(output_root) / run_name
+    run_dir.mkdir(parents=True, exist_ok=False)
     for child in ("samples", "figures", "checkpoints", "logs"):
         (run_dir / child).mkdir(parents=True, exist_ok=True)
     return run_dir

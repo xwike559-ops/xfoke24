@@ -10,6 +10,14 @@ if __package__ is None or __package__ == "":
     sys.path.append(str(Path(__file__).resolve().parents[1]))
 
 
+def seed_worker(worker_id):
+    import torch
+    import numpy as np
+    seed = torch.initial_seed() % 2**32
+    np.random.seed(seed)
+    random.seed(seed)
+
+
 def parse_args():
     """集中管理训练参数，方便每次调模型时直接从命令行覆盖。"""
     parser = argparse.ArgumentParser(description="Train and evaluate Swin fusion experiments.")
@@ -167,6 +175,10 @@ def parse_args():
         help="Residual form: pure (r=a-t) or direct (r=a).",
     )
 
+    parser.add_argument("--focus-gate", default="sigmoid_value",
+                        choices=("sigmoid_value", "softmax_value", "sigmoid_residual",
+                                 "softmax_residual", "fixed_residual"))
+
     # 损失函数与权重。
     # improved 是当前主线版本；stable 保留为对照实验。
     parser.add_argument("--loss", choices=("improved", "stable"), default="improved")
@@ -196,7 +208,16 @@ def parse_args():
     # 服务器或远程训练时通常不需要弹窗，默认只保存图片。
     parser.add_argument("--show-figures", action="store_true")
 
-    return parser.parse_args()
+    parser.add_argument("--amp", choices=["auto","bf16","fp16","off"], default="off")
+    parser.add_argument("--accum-steps", type=int, default=1)
+    parser.add_argument("--resume", type=Path, help="Resume checkpoints/last.pt. epochs is total target.")
+    parser.add_argument("--paired-init", action="store_true")
+    parser.add_argument("--tensorboard", action="store_true")
+    parser.add_argument("--skip-test", action="store_true")
+    args = parser.parse_args()
+    if args.epochs < 1 or args.accum_steps < 1:
+        parser.error("epochs and accum-steps must be positive")
+    return args
 
 
 def build_criterion(args, device):
@@ -240,7 +261,25 @@ def main():
 
     from src.data.multifocus_dataset import MultiFocusDataset
     from src.engine.evaluator import test_model, visualize_results
-    from src.engine.trainer import train_model
+    import json
+    import hashlib
+    from src.engine.trainer import train_model, save_atomic, resolve_amp
+    resume = None
+    if args.resume:
+        resume = torch.load(args.resume, map_location="cpu", weights_only=True)
+        if resume.get("version") != 1 or args.resume.name != "last.pt":
+            raise ValueError("Expected checkpoints/last.pt")
+        resume["config"].setdefault("focus_gate", "sigmoid_value")
+        options = {x.split("=")[0].lstrip("-").replace("-","_") for x in sys.argv[1:] if x.startswith("--")}
+        for k, v in resume["config"].items():
+            if k in ("epochs","skip_test","tensorboard") and k in options:
+                continue
+            if k in options and getattr(args,k) != v:
+                raise ValueError(f"Cannot change {k} during resume")
+            setattr(args,k,v)
+        if args.epochs <= resume["epoch"]:
+            raise ValueError("Set --epochs higher than completed epochs")
+    config = {k:v for k,v in vars(args).items() if k!="resume"}
     from src.models.hybrid_fusion_net import HybridFusionNet
     from src.utils.experiment import make_run_dir, module_hparams, write_run_metadata
 
@@ -254,12 +293,6 @@ def main():
     torch.backends.cudnn.deterministic = True
     torch.backends.cudnn.benchmark = False
 
-    # DataLoader worker 确定性种子
-    def seed_worker(worker_id):
-        worker_seed = args.seed + worker_id
-        np.random.seed(worker_seed)
-        random.seed(worker_seed)
-
     # 自动选择训练设备；命令行传 --device 时优先使用手动指定值。
     device = torch.device(args.device or ("cuda" if torch.cuda.is_available() else "cpu"))
     print(f"Using device: {device}")
@@ -269,17 +302,23 @@ def main():
     # checkpoints/       保存模型权重
     # samples/           保存 fused/mask 单图
     # figures/           保存输入-输出-mask 总览图
-    run_dir = make_run_dir(args.output_root, args.experiment_name)
+    run_dir = args.resume.parent.parent if resume else make_run_dir(args.output_root, args.experiment_name)
     print(f"Experiment run: {run_dir}")
 
     # 读取 train/val/test 数据；路径错误时直接提示并退出。
-    try:
-        train_dataset = MultiFocusDataset(args.train_dir, img_size=args.img_size)
-        val_dataset = MultiFocusDataset(args.val_dir, img_size=args.img_size)
-        test_dataset = MultiFocusDataset(args.test_dir, img_size=args.img_size)
-    except Exception as exc:
-        print(f"Dataset Error: {exc}")
-        return
+    train_dataset = MultiFocusDataset(args.train_dir, img_size=args.img_size)
+    val_dataset = MultiFocusDataset(args.val_dir, img_size=args.img_size)
+    test_dataset = [] if args.skip_test else MultiFocusDataset(args.test_dir, img_size=args.img_size)
+    manifest = {key: ds.image_pairs for key,ds in [('train', train_dataset), ('val', val_dataset)]}
+    files = sorted({p for pairs in manifest.values() for pair in pairs for p in pair})
+    manifest["sha256"] = {f:hashlib.sha256(Path(f).read_bytes()).hexdigest() for f in files}
+    manifest_text = json.dumps(manifest, indent=2, ensure_ascii=False)
+    data_hash = hashlib.sha256(manifest_text.encode()).hexdigest()
+    if resume and resume["dataset_hash"] != data_hash:
+        raise ValueError("Refusing to resume with different dataset or pair ordering")
+    (run_dir/"logs"/"manifest.json").write_text(manifest_text, encoding="utf8")
+    if not train_dataset or not val_dataset:
+        raise ValueError("Empty train or val split")
 
     # DataLoader 负责把图片对组成 batch。
     # 测试集 batch 固定为 1，便于逐对保存结果图。
@@ -324,11 +363,20 @@ def main():
         boundary_attn_beta=args.boundary_attn_beta,
         boundary_attn_stages=args.boundary_attn_stages,
         focus_competition_mode=args.focus_competition_mode,
+        focus_gate=args.focus_gate,
         focus_competition_alpha=args.focus_competition_alpha,
         focus_competition_residual=args.focus_competition_residual,
         use_deeplab=args.use_deeplab,
-        deeplab_ckpt_path=args.deeplab_ckpt_path,
-    ).to(device)
+        deeplab_ckpt_path=None if resume else args.deeplab_ckpt_path,
+        deeplab_pretrained=not bool(resume),
+    )
+    if args.paired_init and not resume:
+        model.init_paired(args.seed)
+    if not resume and args.paired_init:
+        hashes = {k: hashlib.sha256(v.numpy().tobytes()).hexdigest() for k,v in model.state_dict().items()}
+        (run_dir/"logs"/"init_hashes.json").write_text(json.dumps(hashes, indent=2),encoding="utf8")
+        torch.manual_seed(args.seed)
+    model.to(device)
     params = sum(p.numel() for p in model.parameters() if p.requires_grad)
     print(f"Swin-Fusion Model Parameters: {params / 1e6:.2f}M")
     print(f"Bottleneck attention mode: {args.bottleneck_attn_mode}")
@@ -357,6 +405,12 @@ def main():
         run_dir,
         {
             "experiment_name": args.experiment_name,
+            "args": config,
+            "manifest_sha256": data_hash,
+            "environment": {"python": sys.version, "torch": str(torch.__version__), "cuda": torch.version.cuda,
+                            "gpu": torch.cuda.get_device_name(device) if device.type=="cuda" else None},
+            "source_sha256": {str(f):hashlib.sha256(f.read_bytes()).hexdigest()
+                              for f in sorted(Path(__file__).parent.rglob("*.py"))},
             "seed": args.seed,
             "device": str(device),
             "datasets": {
@@ -371,10 +425,13 @@ def main():
                 "lr": args.lr,
                 "weight_decay": args.weight_decay,
                 "num_workers": args.num_workers,
+                "amp": resolve_amp(args.amp, device), "accum_steps": args.accum_steps,
+                "paired_init": args.paired_init,
             },
             "model": {
                 "name": model.__class__.__name__,
                 "trainable_params": params,
+                "total_params": sum(p.numel() for p in model.parameters()),
                 "bottleneck_attn_mode": args.bottleneck_attn_mode,
                 "feature_attn_mode": args.feature_attn_mode,
                 "feature_attn_stages": args.feature_attn_stages,
@@ -389,6 +446,7 @@ def main():
                 "boundary_attn_beta": args.boundary_attn_beta,
                 "boundary_attn_stages": args.boundary_attn_stages,
                 "focus_competition_mode": args.focus_competition_mode,
+                "focus_gate": args.focus_gate,
                 "focus_competition_alpha": args.focus_competition_alpha,
                 "focus_competition_residual": args.focus_competition_residual,
             },
@@ -435,11 +493,14 @@ def main():
         criterion,
         optimizer,
         device,
-        num_epochs=args.epochs,
+        num_epochs=args.epochs, run_dir=run_dir, config=config,
+        resume=resume, dataset_hash=data_hash,
     )
 
     # 模型权重保存在本次 run 的 checkpoints/，避免多个实验互相覆盖。
-    torch.save(trained_model.state_dict(), checkpoint_path)
+    save_atomic(trained_model.state_dict(), checkpoint_path)
+    if args.skip_test:
+        return
     print(f"Model saved: {checkpoint_path}")
 
     # 测试阶段：保存单独 fused/mask 图，以及更方便人工观察的四宫格总览图。

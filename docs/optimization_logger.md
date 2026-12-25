@@ -2196,11 +2196,259 @@ Fused-image observation:
 Mask observation:
 
 Initial decision:
+残差评分修复有效 — 同质区域判别恢复 v2 水平, 边界质量保持 022-a 提升。
+A2 残差评分 (022-b) 接受为新的 Quality Scorer baseline。
 
 Next step:
 ```
+→ 实施 P0 第二步: B2 残差门控 (Entry 022-c)
+
+---
+
+Entry 022-c — B2: Residual Gating for V-Gating (Soft Gating)
+
+Date: 2026-05-26
+
+Status: 已实现, 等待用户实验
+
+Design Alignment:
+
+- 本条目是 FocusCompetitionCrossFuse P0 优化的第二步 (B2 方案)。
+- 仅修改 V-gating 的硬度, 不改变 quality scorer 或交叉注意力结构。
+- CLI 接口不变。
+
+Root Cause:
+
+v2 的 V-gating 使用硬门控:
+  V' = t * Q,  Q ∈ [0,1]
+
+当 Q → 0 (散焦 token), 该 token 被完全消除:
+- 散焦区域的 token 仍然编码了全局上下文信息 (如光照、颜色)。
+- 完全抑制意味着交叉注意力无法利用这些全局线索。
+- Sigmoid 饱和区梯度消失: 一旦 scorer 输出 Q≈0, 梯度几乎为零,
+  scorer 难以从 "过度抑制" 中恢复。
+- 没有机制让模型在 "信任" 和 "拒绝" 之间平滑过渡。
+
+Fix — Residual Gating (B2):
+
+引入可学习残差比例 λ ∈ (0, 1):
+  V' = t * (λ + (1-λ) * Q)
+
+其中 λ = sigmoid(raw), raw 初始化为 -2.2 (λ ≈ 0.1)。
+
+行为:
+  Q = 1.0  → V' = t * (λ + (1-λ)*1.0) = t              ← 完整通过
+  Q = 0.5  → V' = t * (λ + (1-λ)*0.5) = t * 0.55       ← 部分通过
+  Q = 0.0  → V' = t * (λ + (1-λ)*0.0) = t * λ ≈ t*0.1  ← 保留 λ=10%
+
+解释:
+- λ 控制 "信任下限": 即使 scorer 认为 token 完全不靠谱, 仍有 λ
+  比例的信息通过, 保证全局上下文不会完全丢失。
+- 训练初 λ≈0.1, 接近硬门控行为但保留梯度逃生通道。
+- 模型可以学习调整 λ: 增大 → 更软门控 (保守), 减小 → 更硬门控 (激进)。
+- Sigmoid 参数化保证梯度平滑且 λ ∈ (0, 1)。
+
+Parameter:
+  self.residual_gate_raw (1 scalar): +1 参数
+  Initialized to -2.2 (λ ≈ 0.1)
+
+Changed Files:
+
+- src/models/hybrid_fusion_net.py (FocusCompetitionCrossFuse class)
+  - __init__: 新增 self.residual_gate_raw (line ~608)
+  - forward Step 2: V = t * (λ + (1-λ)*Q) (line ~685)
+
+Design Rationale:
+
+1. 为何用 sigmoid 而非 clamp?
+   Sigmoid 提供平滑梯度, 对 λ 的任何值都有非零梯度, 避免 clamp
+   在边界处的梯度截断。
+
+2. 为何 λ 初始化为 0.1 而非 0?
+   训练初给 scorer 一个 "安全网" — 即使 scorer 输出错误, 梯度也能
+   通过残差路径传回。随着 scorer 变好, λ 可以学得更小 (门控更硬)。
+
+3. 为何 λ 共享 (不分 Q1/Q2)?
+   λ 控制的是 "门控机制的硬度", 而非 "哪个分支更好"。
+   这两个概念正交。分支判别由 Q1/Q2 独立完成。
+
+Test Commands:
+
+# B2 (learned, 残差门控 + A2 残差评分)
+python src/main.py --experiment-name fc_b2_learned --train-dir dataset/train --val-dir dataset/val --test-dir dataset/test --img-size 512 --batch-size 2 --epochs 10 --bottleneck-attn-mode focus_competition --focus-competition-mode learned --focus-competition-alpha 1.0 --focus-competition-residual pure --feature-attn-config stage1:eca_spatial,stage2:multiscale,stage3:spatial,stage4:eca --boundary-attn-mode none --w-ssim 0.5 --w-struct 0.3
+
+# B2 (hybrid)
+python src/main.py --experiment-name fc_b2_hybrid --train-dir dataset/train --val-dir dataset/val --test-dir dataset/test --img-size 512 --batch-size 2 --epochs 10 --bottleneck-attn-mode focus_competition --focus-competition-mode hybrid --focus-competition-alpha 1.0 --focus-competition-residual pure --feature-attn-config stage1:eca_spatial,stage2:multiscale,stage3:spatial,stage4:eca --boundary-attn-mode none --w-ssim 0.5 --w-struct 0.3
+
+Expected Observations:
+
+- 训练应更稳定 (Q 不会过早饱和到 0/1)。
+- 散焦区域 token 仍保留少量全局上下文, fused 图像颜色/光照更一致。
+- 训练结束后查看 λ 的收敛值: 如果 λ → 0 (raw → -∞), 说明模型偏好硬门控;
+  如果 λ 保持在 0.1-0.3, 说明软门控确实有持续价值。
+- λ 收敛值可记录到实验元数据中。
+
+Manual Test Conclusion:
+
+```text
+Run directories:
+
+B2 测试效果不行 — 残差门控被拒绝。
+
+失败原因分析:
+  残差门控 V' = t*(λ+(1-λ)*Q) 强制保留 10% 的散焦 token 信息。
+  如果 quality scorer 对某个 token 输出低 Q 是正确的 (该 token 确实散焦),
+  强制保留 10% 反而是让散焦噪声污染交叉注意力。
+  "防止过度抑制" 的前提是 scorer 可能出错, 但如果 scorer 的判断是对的,
+  残差门控就是有害的。
+
+关键洞察:
+  B2 是"治标" — 修改门控机制来容忍 scorer 错误。
+  应该"治本" — 直接提高 scorer 的准确性, 让它更少的出错。
+  如果 scorer 足够准确, 硬门控反而是最优的。
+
 Initial decision:
+B2 方案拒绝。代码已回滚。转向 E1 方案: 弱监督 Quality 信号。
 
 Next step:
 ```
-等待用户审查分析文档, 讨论优化方向的可行性, 决定第一阶段实施的具体方案。
+→ 实施 E1: LoG-ratio 弱监督 Quality (Entry 022-d)
+
+---
+
+Entry 022-d — E1: Weak Supervision for Quality Scorer (LoG-Ratio Guidance)
+
+Date: 2026-05-26
+
+Status: 待实现, 等待用户确认方案
+
+Design Alignment:
+
+- 本条目是 FocusCompetitionCrossFuse P0 优化的第三步 (E1 方案)。
+- B2 (残差门控) 被拒绝后, 方向从 "容忍 scorer 错误" 转向 "提高 scorer 精度"。
+- 不改变 V-gating 机制 (维持 v2 硬门控) 或交叉注意力结构。
+
+Problem:
+
+Quality scorer 完全无监督, 仅通过 fusion loss 间接优化。这导致:
+  - Scorer 可能学到"对 loss 有利的任意变换"而非"物理聚焦质量"。
+  - 没有显式信号告诉 scorer 什么是好的 Q。
+  - A2b 的跨分支对比改善了相对判断, 但没有给出绝对质量参考。
+
+Fix — E1 Weak Supervision:
+
+利用已有的 LoG ratio (在 SemanticPriorM 和 L_detail/L_ssim 中已计算)
+作为 quality 的弱标签, 提供极低权重的方向引导:
+
+  w_LoG = |LoG(img1)| / (|LoG(img1)| + |LoG(img2)| + eps)  ∈ [0,1]
+
+  L_q = MSE(Q1, w_LoG) + MSE(Q2, (1 - w_LoG))
+
+  Total:  fusion_loss + w_q * L_q
+
+其中 w_q 默认很小 (如 0.01), 仅提供方向引导:
+  - 在 Q1 应该高的地方 (img1 聚焦), w_LoG→1 提供了正向信号
+  - 在 Q1 应该低的地方 (img1 散焦), w_LoG→0 提供了抑制信号
+
+关键设计权衡:
+
+  LoG ratio 作为弱标签的优缺点:
+    + 无参, 可导, 已在代码中可用
+    + 物理含义明确: 高 LoG 能量 ≈ 聚焦, 低 ≈ 散焦
+    - 不完美: 纹理区域天然高 LoG, 平滑区域天然低 LoG
+    - 作为"弱"标签 (w_q=0.01) 刚好: 够提供方向, 不够强行对齐
+
+  为何 w_q 要这么小?
+    如果 w_q 太大, scorer 退化为模仿 LoG ratio → 失去了学习超越
+    LoG 的更好质量表示的能力。小权重提供先验引导而不取代学习。
+
+Implementation:
+
+1. FocusCompetitionCrossFuse: 存储非 detach 的 _q1_raw, _q2_raw (lines ~677-678)
+2. HybridFusionNet.forward: 将 Q reshape 为 2D spatial map 并返回 (lines ~1179-1188)
+3. ImprovedFusionLoss: 新增 w_q 参数, forward 接受 q1/q2, 复用 LoG ratio w 计算 L_q
+   L_q = MSE(Q1, adaptive_avg_pool(w)) + MSE(Q2, 1 - adaptive_avg_pool(w))
+4. trainer.py: 解包扩展为 5 (model) + 9 (loss) 个值, tqdm 增加 "q" 项
+5. main.py: --w-q 参数 (default 0.0)
+
+Changed Files:
+- src/models/hybrid_fusion_net.py  (FocusCompetitionCrossFuse + HybridFusionNet)
+- src/losses/ImprovedFusionLoss.py   (w_q + L_q computation)
+- src/engine/trainer.py              (unpacking + tqdm)
+- src/engine/evaluator.py            (unpacking fix)
+- scripts/demo_custom_deeplab_fusion.py (unpacking fix)
+- src/main.py                        (--w-q CLI + metadata)
+- docs/optimization_logger.md        (this entry)
+
+Key Design Decisions:
+
+1. LoG ratio 复用: w = abs1/(abs1+abs2) 已在 L_detail/L_ssim 计算, 直接用
+   adaptive_avg_pool2d 下采样到 Q 的空间尺寸 (64×64), 零额外计算开销。
+
+2. Q 的非 detach 存储: _q1_raw/_q2_raw 保留梯度, 让 L_q 的梯度直接流回
+   quality scorer (q_base + q_mod)。
+
+3. 非 focus_competition 模式兼容: q1/q2 为 None 时 L_q=0, 不影响 pseudo
+   和 true_cross 模式的训练。
+
+Return Signature Change (BACKWARD INCOMPATIBLE):
+  OLD: fused, mask, mask_logits = model(img1, img2)
+  NEW: fused, mask, mask_logits, q1, q2 = model(img1, img2)
+  All call sites updated (trainer, evaluator, demo, predictor already generic).
+
+Test Commands:
+
+# E1 weak supervision (w_q=0.01, learned)
+python src/main.py --experiment-name fc_e1_learned --train-dir dataset/train --val-dir dataset/val --test-dir dataset/test --img-size 512 --batch-size 2 --epochs 10 --bottleneck-attn-mode focus_competition --focus-competition-mode learned --focus-competition-alpha 1.0 --focus-competition-residual pure --feature-attn-config stage1:eca_spatial,stage2:multiscale,stage3:spatial,stage4:eca --boundary-attn-mode none --w-ssim 0.5 --w-struct 0.3 --w-q 0.01
+
+# E1 weak supervision (w_q=0.01, hybrid)
+python src/main.py --experiment-name fc_e1_hybrid --train-dir dataset/train --val-dir dataset/val --test-dir dataset/test --img-size 512 --batch-size 2 --epochs 10 --bottleneck-attn-mode focus_competition --focus-competition-mode hybrid --focus-competition-alpha 1.0 --focus-competition-residual pure --feature-attn-config stage1:eca_spatial,stage2:multiscale,stage3:spatial,stage4:eca --boundary-attn-mode none --w-ssim 0.5 --w-struct 0.3 --w-q 0.01
+
+# w_q weight sweep (optional)
+python src/main.py --experiment-name fc_e1_wq002 --train-dir dataset/train --val-dir dataset/val --test-dir dataset/test --img-size 512 --batch-size 2 --epochs 10 --bottleneck-attn-mode focus_competition --focus-competition-mode learned --focus-competition-alpha 1.0 --focus-competition-residual pure --feature-attn-config stage1:eca_spatial,stage2:multiscale,stage3:spatial,stage4:eca --boundary-attn-mode none --w-ssim 0.5 --w-struct 0.3 --w-q 0.002
+python src/main.py --experiment-name fc_e1_wq005 --train-dir dataset/train --val-dir dataset/val --test-dir dataset/test --img-size 512 --batch-size 2 --epochs 10 --bottleneck-attn-mode focus_competition --focus-competition-mode learned --focus-competition-alpha 1.0 --focus-competition-residual pure --feature-attn-config stage1:eca_spatial,stage2:multiscale,stage3:spatial,stage4:eca --boundary-attn-mode none --w-ssim 0.5 --w-struct 0.3 --w-q 0.05
+
+Expected Observations:
+
+- L_q 应在训练过程中稳定下降, 表明 scorer 学习对齐 LoG ratio。
+- Mask 在聚焦区域内部的错误选择应减少 (scorer 得到更明确的信号)。
+- Q1/Q2 可视化应显示与 LoG ratio 更相似的模式, 但不完全相同
+  (模型仍可通过 fusion loss 学习超越 LoG 的质量表示)。
+- 如果 w_q 太大 (≥0.05), scorer 可能过度依赖 LoG, 失去学习
+  更好表示的灵活性。
+
+Manual Test Conclusion:
+
+```text
+Run directories:
+
+E1 测试效果也不行 — 弱监督被拒绝。
+
+失败原因分析:
+  LoG ratio 作为弱标签存在根本性的信息不匹配:
+  1. LoG ratio 是 2nd-order 导数响应比 (高频能量), 衡量的是"纹理锐度"。
+  2. Q 需要衡量的是"该 token 作为交叉注意力 source 的可靠性"。
+  3. 两者在概念上相关但不相等: 高 LoG 区域确实是聚焦的, 但低 LoG 区域
+     可能是"聚焦的平滑区域" (如天空) 或"散焦区域"。
+  4. 用 MSE(Q, w_LoG) 强制对齐会迫使 Q 将平滑的聚焦区域误判为散焦。
+
+  更根本的问题: LoG ratio 是 pixel-level 信号, Q 是 stage4 token-level
+  信号 (64×64, 每个 token 压缩了 8×8 的图像信息)。自适应平均池化
+  只是空间降采样, 但语义鸿沟 (low-level vs high-level) 无法弥合。
+
+关键洞察:
+  弱监督的方向是对的, 但 LoG ratio 不是合适的弱标签。
+  可行的替代路线:
+  - 使用 stage4 特征本身的能量差异作为弱标签 (而非图像空间 LoG)
+  - 使用 learnable prior (不依赖外部手工特征)
+  - 或者干脆放弃 E 方向, 转投 C1 (迭代精炼交叉注意力)
+
+Initial decision:
+E1 (LoG-ratio 弱监督) 方案拒绝。代码已回滚。
+P0 优化结果: A2b (残差评分) 接受, B2 (残差门控) 拒绝, E1 (弱监督) 拒绝。
+
+Next step:
+```
+讨论下一步方向:
+- 继续 P1 方向? (C1 迭代精炼 / B1 可学习温度 / A3 卷积 head)
+- 还是从 C1 (迭代精炼) 开始?
